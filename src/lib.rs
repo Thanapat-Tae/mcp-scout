@@ -1,0 +1,11 @@
+//! mcp-scout: passive, read-only MCP diagnostics for Claude Code and OpenAI Codex.
+
+pub mod agents;
+pub mod checks;
+pub mod drift;
+pub mod model;
+pub mod parse;
+pub mod paths;
+pub mod procs;
+pub mod redact;
+pub mod report;

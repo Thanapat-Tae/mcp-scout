@@ -1,0 +1,599 @@
+//! Running-process inspection. Read-only: reads the OS process table, never touches processes.
+
+use crate::checks::{canonical_program, launch};
+use crate::drift::{identity, signature};
+use crate::model::*;
+use crate::paths::{looks_absolute, norm};
+use crate::redact::redact_args;
+use regex::Regex;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug)]
+pub struct RawProc {
+    pub pid: u32,
+    pub ppid: Option<u32>,
+    pub name: String,
+    pub cmd: Vec<String>,
+    pub rss: u64,
+    pub cpu: f32,
+    pub run_secs: u64,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ServerRef {
+    pub agent: Agent,
+    pub name: String,
+}
+
+/// One MCP server process tree (launcher wrappers + the real server).
+#[derive(Serialize, Debug, Clone)]
+pub struct McpTree {
+    pub pid: u32,
+    pub name: String,
+    pub processes: usize,
+    pub rss_mb: f64,
+    pub cpu_percent: f32,
+    pub uptime_secs: u64,
+    pub confidence: Status,
+    pub servers: Vec<ServerRef>,
+    pub owner: Option<String>,
+    pub command_line: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct ResourceReport {
+    pub trees: Vec<McpTree>,
+    pub total_rss_mb: f64,
+    pub findings: Vec<Finding>,
+}
+
+const RUNTIMES: &[&str] = &[
+    "node", "npx", "python", "pythonw", "python3", "py", "uv", "uvx", "deno", "bun", "bunx",
+    "dotnet", "java", "cmd",
+];
+const AGENT_HOSTS: &[(&str, &str)] = &[("claude", "Claude Code"), ("codex", "OpenAI Codex")];
+const HEAVY_BYTES: u64 = 1 << 30;
+
+static LOOKS_MCP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)modelcontextprotocol|(^|[\\/\s@._=-])mcp([\\/\s@._-]|\.exe|$)|mcp[-_]server|[-_]mcp\b").unwrap()
+});
+
+pub fn snapshot() -> anyhow::Result<Vec<RawProc>> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new().map_err(|e| anyhow::anyhow!("process table unavailable: {e}"))?;
+    let kind = ProcessRefreshKind::everything();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+    Ok(sys
+        .processes()
+        .values()
+        .map(|p| RawProc {
+            pid: p.pid().as_u32(),
+            ppid: p.parent().map(|x| x.as_u32()),
+            name: p.name().to_string_lossy().into_owned(),
+            cmd: p
+                .cmd()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+            rss: p.memory(),
+            cpu: p.cpu_usage(),
+            run_secs: p.run_time(),
+        })
+        .collect())
+}
+
+/// Tokens a process must show to count as this server.
+struct Matcher {
+    server: ServerRef,
+    /// Distinguishing thing (package, script path or non-generic program).
+    identity: String,
+    /// Every non-secret argument (strict match).
+    args: Vec<String>,
+}
+
+/// Substitutes the plugin-root template the agent would substitute at launch.
+fn with_plugin_root(s: &Server) -> Server {
+    let mut s = s.clone();
+    if let Some(root) = s.plugin_root.clone() {
+        let sub = |t: &str| {
+            ["${CLAUDE_PLUGIN_ROOT}", "${CODEX_PLUGIN_ROOT}"]
+                .iter()
+                .fold(t.to_string(), |acc, k| acc.replace(k, &root))
+        };
+        s.command = s.command.as_deref().map(sub);
+        s.args = s.args.iter().map(|a| sub(a)).collect();
+    }
+    s
+}
+
+fn matcher(s: &Server) -> Option<Matcher> {
+    if s.transport != Transport::Stdio {
+        return None;
+    }
+    let s = &with_plugin_root(s);
+    let l = launch(s)?;
+    let sig = signature(s);
+    let id = identity(&sig)?;
+    let mut args: Vec<String> = l
+        .args
+        .iter()
+        .filter(|a| !a.contains("<redacted>") && !a.starts_with("${"))
+        .map(|a| norm_tok(a))
+        .collect();
+    let prog = canonical_program(&l.program);
+    if !args.contains(&prog) {
+        args.push(prog);
+    }
+    Some(Matcher {
+        server: ServerRef {
+            agent: s.agent,
+            name: s.name.clone(),
+        },
+        identity: norm_tok(&id),
+        args,
+    })
+}
+
+fn norm_tok(s: &str) -> String {
+    if looks_absolute(s) {
+        norm(s)
+    } else {
+        s.to_lowercase()
+    }
+}
+
+/// Process tokens: every argument plus the executable base name, normalized.
+fn proc_tokens(p: &RawProc) -> Vec<String> {
+    let mut t: Vec<String> = p.cmd.iter().map(|a| norm_tok(a)).collect();
+    t.push(canonical_program(&p.name));
+    t
+}
+
+fn match_level(m: &Matcher, toks: &[String]) -> Option<Status> {
+    let has_id = toks
+        .iter()
+        .any(|t| t == &m.identity || t.contains(&m.identity) || canonical_program(t) == m.identity);
+    if !has_id {
+        return None;
+    }
+    let strict = m.args.iter().all(|a| {
+        toks.iter()
+            .any(|t| t == a || (a.len() > 6 && t.contains(a.as_str())))
+    });
+    Some(if strict {
+        Status::Verified
+    } else {
+        Status::Warning
+    })
+}
+
+fn redacted_cmdline(p: &RawProc) -> String {
+    let (args, _) = redact_args(&p.cmd);
+    let s = args.join(" ");
+    if s.chars().count() > 160 {
+        format!("{}…", s.chars().take(160).collect::<String>())
+    } else {
+        s
+    }
+}
+
+pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceReport {
+    let by_pid: HashMap<u32, &RawProc> = raw.iter().map(|p| (p.pid, p)).collect();
+    let matchers: Vec<Matcher> = servers.iter().filter_map(matcher).collect();
+    let excluded: HashSet<(Agent, &str)> = servers
+        .iter()
+        .filter(|s| s.state == State::Excluded)
+        .map(|s| (s.agent, s.name.as_str()))
+        .collect();
+    let host_of = |name: &str| {
+        AGENT_HOSTS
+            .iter()
+            .find(|(h, _)| canonical_program(name).starts_with(h))
+            .map(|(_, l)| l.to_string())
+    };
+
+    let owner_of = |pid: u32| -> Option<String> {
+        let mut cur = by_pid.get(&pid)?.ppid;
+        let mut hops = 0;
+        while let Some(pp) = cur {
+            let p = by_pid.get(&pp)?;
+            if let Some(o) = host_of(&p.name) {
+                return Some(o);
+            }
+            cur = p.ppid;
+            hops += 1;
+            if hops > 32 {
+                break;
+            }
+        }
+        None
+    };
+
+    // 1. classify each process
+    let mut matched: HashMap<u32, (Status, Vec<ServerRef>)> = HashMap::new();
+    let mut unreadable = 0usize;
+    for p in raw {
+        if p.pid == self_pid
+            || host_of(&p.name).is_some()
+            || canonical_program(&p.name) == "mcp-scout"
+        {
+            continue;
+        }
+        let runtime = RUNTIMES.contains(&canonical_program(&p.name).as_str());
+        if p.cmd.is_empty() {
+            if runtime {
+                unreadable += 1;
+            }
+            continue;
+        }
+        let toks = proc_tokens(p);
+        let mut hits: Vec<(Status, ServerRef)> = matchers
+            .iter()
+            .filter_map(|m| match_level(m, &toks).map(|l| (l, m.server.clone())))
+            .collect();
+        if hits.is_empty() {
+            if (runtime || canonical_program(&p.name).contains("mcp"))
+                && LOOKS_MCP.is_match(&p.cmd.join(" "))
+            {
+                matched.insert(p.pid, (Status::Warning, vec![]));
+            }
+            continue;
+        }
+        let best = hits.iter().map(|(l, _)| *l).min().unwrap();
+        hits.retain(|(l, _)| *l == best);
+        matched.insert(p.pid, (best, hits.into_iter().map(|(_, s)| s).collect()));
+    }
+
+    // 2. close over descendants (launcher wrappers, helpers)
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in raw {
+        if let Some(pp) = p.ppid {
+            children.entry(pp).or_default().push(p.pid);
+        }
+    }
+    let mut members: HashSet<u32> = matched.keys().copied().collect();
+    let mut stack: Vec<u32> = members.iter().copied().collect();
+    while let Some(x) = stack.pop() {
+        for c in children.get(&x).into_iter().flatten() {
+            if *c != self_pid && members.insert(*c) {
+                stack.push(*c);
+            }
+        }
+    }
+
+    // 3. one tree per root
+    let mut trees = vec![];
+    for &pid in &members {
+        let p = by_pid[&pid];
+        if p.ppid.is_some_and(|pp| members.contains(&pp)) {
+            continue;
+        }
+        let mut group = vec![pid];
+        let mut i = 0;
+        while i < group.len() {
+            for c in children.get(&group[i]).into_iter().flatten() {
+                if members.contains(c) {
+                    group.push(*c);
+                }
+            }
+            i += 1;
+        }
+        // Keep only the strongest evidence in the tree, then prefer the config of the
+        // agent that actually owns the process.
+        let owner = owner_of(pid);
+        let best = group
+            .iter()
+            .filter_map(|g| matched.get(g))
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(l, _)| *l)
+            .min();
+        let mut refs: Vec<ServerRef> = vec![];
+        for (l, s) in group.iter().filter_map(|g| matched.get(g)) {
+            if Some(*l) != best {
+                continue;
+            }
+            for r in s {
+                if !refs.iter().any(|x| x.name == r.name && x.agent == r.agent) {
+                    refs.push(r.clone());
+                }
+            }
+        }
+        if let Some(o) = &owner {
+            let mine: Vec<ServerRef> = refs
+                .iter()
+                .filter(|r| r.agent.label() == o)
+                .cloned()
+                .collect();
+            refs = mine;
+        }
+        let conf = if refs.is_empty() {
+            Status::Warning
+        } else {
+            best.unwrap_or(Status::Warning)
+        };
+        trees.push(McpTree {
+            pid,
+            name: p.name.clone(),
+            processes: group.len(),
+            rss_mb: group.iter().map(|g| by_pid[g].rss).sum::<u64>() as f64 / 1048576.0,
+            cpu_percent: group.iter().map(|g| by_pid[g].cpu).sum(),
+            uptime_secs: p.run_secs,
+            confidence: conf,
+            servers: refs,
+            owner,
+            command_line: redacted_cmdline(p),
+        });
+    }
+    trees.sort_by(|a, b| b.rss_mb.total_cmp(&a.rss_mb));
+
+    // 4. findings
+    let mut findings = vec![];
+    if unreadable > 0 {
+        findings.push(Finding::info(Status::Unknown, "cmdline-unreadable", format!("{unreadable} runtime process(es) had unreadable command lines (other user or elevated); they could not be classified")));
+    }
+    let mut instances: BTreeMap<(Agent, String), usize> = BTreeMap::new();
+    for t in &trees {
+        for s in &t.servers {
+            *instances.entry((s.agent, s.name.clone())).or_default() += 1;
+        }
+        let label = t
+            .servers
+            .first()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| t.name.clone());
+        if t.rss_mb * 1048576.0 >= HEAVY_BYTES as f64 {
+            findings.push(Finding::problem(
+                Status::Verified,
+                "heavy-process",
+                format!("`{label}` (pid {}) tree uses {:.0} MB", t.pid, t.rss_mb),
+            ));
+        }
+        for s in &t.servers {
+            if excluded.contains(&(s.agent, s.name.as_str())) {
+                findings.push(Finding::problem(Status::Warning, "running-but-disabled", format!("`{}` ({}) is running although its config marks it disabled/excluded (pid {})", s.name, s.agent.label(), t.pid)));
+            }
+        }
+        if t.owner.is_none() {
+            findings.push(Finding::problem(Status::Warning, "no-agent-ancestor", format!("`{label}` (pid {}) has no running Claude/Codex ancestor; it may be orphaned (or its launcher exited)", t.pid)));
+        }
+        if t.servers.is_empty() {
+            findings.push(Finding::problem(
+                Status::Warning,
+                "unconfigured-mcp-process",
+                format!(
+                    "pid {} looks like an MCP server but matches no configured server",
+                    t.pid
+                ),
+            ));
+        }
+    }
+    for ((agent, name), n) in instances {
+        if n > 1 {
+            findings.push(Finding::info(
+                Status::Verified,
+                "multiple-instances",
+                format!("`{name}` ({}) is running {n} times", agent.label()),
+            ));
+        }
+    }
+    let total = trees.iter().map(|t| t.rss_mb).sum();
+    ResourceReport {
+        trees,
+        total_rss_mb: total,
+        findings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_server;
+    use serde_json::json;
+
+    fn p(pid: u32, ppid: u32, name: &str, cmd: &[&str], mb: u64) -> RawProc {
+        RawProc {
+            pid,
+            ppid: Some(ppid),
+            name: name.into(),
+            cmd: cmd.iter().map(|s| s.to_string()).collect(),
+            rss: mb << 20,
+            cpu: 1.0,
+            run_secs: 60,
+        }
+    }
+    fn srv(name: &str, v: serde_json::Value) -> Server {
+        parse_server(
+            Agent::Claude,
+            name,
+            Scope {
+                kind: ScopeKind::User,
+                path: None,
+            },
+            "f",
+            &v,
+        )
+    }
+
+    #[test]
+    fn groups_wrapper_tree_and_attributes_owner() {
+        let servers = vec![srv(
+            "fs",
+            json!({"command":"cmd","args":["/c","npx","-y","@m/server-filesystem","C:\\data"]}),
+        )];
+        let raw = vec![
+            p(1, 0, "claude.exe", &["claude"], 300),
+            p(
+                2,
+                1,
+                "cmd.exe",
+                &["cmd", "/c", "npx", "-y", "@m/server-filesystem", "C:\\data"],
+                4,
+            ),
+            p(
+                3,
+                2,
+                "node.exe",
+                &[
+                    "node",
+                    "C:\\x\\npx-cli.js",
+                    "-y",
+                    "@m/server-filesystem",
+                    "C:\\data",
+                ],
+                60,
+            ),
+            p(
+                4,
+                3,
+                "node.exe",
+                &[
+                    "node",
+                    "C:\\cache\\node_modules\\@m\\server-filesystem\\dist\\index.js",
+                    "C:\\data",
+                ],
+                90,
+            ),
+            p(5, 1, "node.exe", &["node", "other.js"], 50),
+        ];
+        let r = classify(&raw, &servers, 999);
+        assert_eq!(r.trees.len(), 1);
+        let t = &r.trees[0];
+        assert_eq!(t.processes, 3);
+        assert_eq!(t.confidence, Status::Verified);
+        assert_eq!(t.owner.as_deref(), Some("Claude Code"));
+        assert_eq!(t.servers[0].name, "fs");
+        assert!((t.rss_mb - 154.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn unrelated_runtimes_are_not_flagged() {
+        let servers = vec![srv(
+            "fs",
+            json!({"command":"npx","args":["-y","@m/server-filesystem"]}),
+        )];
+        let raw = vec![
+            p(
+                2,
+                1,
+                "node.exe",
+                &["node", "vite.js", "--port", "3000"],
+                200,
+            ),
+            p(3, 1, "python.exe", &["python", "app.py"], 30),
+        ];
+        assert!(classify(&raw, &servers, 999).trees.is_empty());
+    }
+
+    #[test]
+    fn unconfigured_mcp_lookalike_is_warning_and_orphan_flagged() {
+        let raw = vec![p(
+            7,
+            0,
+            "node.exe",
+            &["node", "C:\\x\\mcp-server\\index.js"],
+            40,
+        )];
+        let r = classify(&raw, &[], 999);
+        assert_eq!(r.trees.len(), 1);
+        assert_eq!(r.trees[0].confidence, Status::Warning);
+        let codes: Vec<_> = r.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(
+            codes.contains(&"unconfigured-mcp-process") && codes.contains(&"no-agent-ancestor")
+        );
+    }
+
+    #[test]
+    fn process_command_lines_are_redacted() {
+        let servers = vec![srv("g", json!({"command":"mytool","args":["serve"]}))];
+        let raw = vec![p(
+            2,
+            0,
+            "mytool.exe",
+            &[
+                "mytool",
+                "serve",
+                "--api-key",
+                "SECRET-VALUE-123",
+                "--token=abc",
+            ],
+            10,
+        )];
+        let r = classify(&raw, &servers, 999);
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(!j.contains("SECRET-VALUE") && !j.contains("abc\""));
+    }
+
+    #[test]
+    fn plugin_root_template_is_resolved_for_matching() {
+        let mut s = srv(
+            "hackerone",
+            json!({"command":"python3","args":["${CLAUDE_PLUGIN_ROOT}/mcp/h/server.py"]}),
+        );
+        s.plugin_root = Some(r"C:\Users\u\.claude\plugins\cache\m\p\2.1.0".into());
+        let raw = vec![
+            p(1, 0, "claude.exe", &["claude"], 1),
+            p(
+                2,
+                1,
+                "python3.exe",
+                &[
+                    "python3",
+                    "C:/Users/u/.claude/plugins/cache/m/p/2.1.0/mcp/h/server.py",
+                ],
+                30,
+            ),
+        ];
+        let r = classify(&raw, &[s], 999);
+        assert_eq!(r.trees.len(), 1);
+        assert_eq!(r.trees[0].servers[0].name, "hackerone");
+        assert_eq!(r.trees[0].confidence, Status::Verified);
+    }
+
+    #[test]
+    fn owner_agent_config_wins_over_same_named_other_agent() {
+        let mk = |a: Agent, ctx: &str| {
+            parse_server(
+                a,
+                "serena",
+                Scope {
+                    kind: ScopeKind::User,
+                    path: None,
+                },
+                "f",
+                &json!({"command":"serena","args":["start", format!("--context={ctx}")]}),
+            )
+        };
+        let servers = vec![mk(Agent::Claude, "claude-code"), mk(Agent::Codex, "codex")];
+        let raw = vec![
+            p(1, 0, "codex.exe", &["codex"], 1),
+            p(
+                2,
+                1,
+                "serena.exe",
+                &["serena", "start", "--context=codex"],
+                30,
+            ),
+        ];
+        let r = classify(&raw, &servers, 999);
+        assert_eq!(r.trees[0].servers.len(), 1);
+        assert_eq!(r.trees[0].servers[0].agent, Agent::Codex);
+    }
+
+    #[test]
+    fn duplicate_instances_reported() {
+        let servers = vec![srv(
+            "s",
+            json!({"command":"serena","args":["start-mcp-server"]}),
+        )];
+        let raw = vec![
+            p(2, 0, "serena.exe", &["serena", "start-mcp-server"], 10),
+            p(3, 0, "serena.exe", &["serena", "start-mcp-server"], 10),
+        ];
+        let r = classify(&raw, &servers, 999);
+        assert!(r.findings.iter().any(|f| f.code == "multiple-instances"));
+    }
+}
