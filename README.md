@@ -4,22 +4,22 @@ Passive, read-only diagnostics for the MCP servers configured in **Claude Code**
 
 `mcp-scout` reads agent configuration files and the OS process table. It **never starts an MCP server, never probes one over the network, and never writes to any agent configuration.** Output separates what it *verified* from what it only *suspects* or *cannot know*.
 
-> Status: `0.1.0`, first private release. Passed independent review and acceptance (seven independent review rounds); 145 automated tests pass (unit, integration and per-finding regression tests) on native Windows, with `cargo fmt`, strict Clippy and `--locked` builds clean. Smoke-tested against a real Claude Code + Codex installation. Not published to crates.io (`publish = false`).
+> Status: `0.2.0`, release candidate (not published). Adds a read-only MCP server interface (`mcp-scout mcp`, stdio only). 184 automated tests pass on native Windows in the release configuration (`cargo test --release --locked`), with `cargo fmt`, strict Clippy and `--locked` builds clean. Acceptance: a targeted source review of the request-lifecycle correction, an independent native stdio runtime check (62/62, both supported MCP protocol revisions), Claude Code and Codex compatibility, and ChatGPT through a Secure MCP Tunnel (conditional; see `Limitations`). A full independent security review of the MCP module and its dependencies is not yet done. Not published to crates.io (`publish = false`).
 
 ## Install
 
 Windows x64 only.
 
-**From the release archive** (`mcp-scout-v0.1.0-windows-x64.zip`): verify it against `SHA256SUMS.txt`, extract `mcp-scout.exe` to a directory on your `PATH`.
+**From the release archive** (`mcp-scout-v0.2.0-windows-x64.zip`): verify it against `SHA256SUMS.txt`, extract `mcp-scout.exe` to a directory on your `PATH`.
 
 ```powershell
-(Get-FileHash .\mcp-scout-v0.1.0-windows-x64.zip -Algorithm SHA256).Hash   # compare with SHA256SUMS.txt
-Expand-Archive .\mcp-scout-v0.1.0-windows-x64.zip -DestinationPath .
-Copy-Item .\mcp-scout-v0.1.0-windows-x64\mcp-scout.exe "$env:USERPROFILE\.cargo\bin\"   # or any directory on PATH
+(Get-FileHash .\mcp-scout-v0.2.0-windows-x64.zip -Algorithm SHA256).Hash   # compare with SHA256SUMS.txt
+Expand-Archive .\mcp-scout-v0.2.0-windows-x64.zip -DestinationPath .
+Copy-Item .\mcp-scout-v0.2.0-windows-x64\mcp-scout.exe "$env:USERPROFILE\.cargo\bin\"   # or any directory on PATH
 mcp-scout --version
 ```
 
-**From source** (Rust 1.95 or newer; the minimum is set by the `sysinfo` dependency):
+**From source** (Rust 1.95 or newer: the declared minimum is the highest `rust-version` in the locked Windows dependency graph, set by `sysinfo`; releases are built and tested with 1.100.1 only, so 1.95 itself is not verified):
 
 ```powershell
 cargo install --path . --locked
@@ -55,6 +55,44 @@ Findings: 2 verified, 2 warnings, 0 unknown
 Notes
   VERIFIED identical in both agents (expected duplication): server-3
 ```
+
+## Use as an MCP server
+
+`mcp-scout mcp` serves the same three diagnostics as read-only MCP tools over **stdio** (no listener, no network). It is the CLI's output boundary on another channel: only opaque ids, counts and fixed vocabulary leave the process; no names, paths, arguments, URLs or environment or header values. It has no `--json` mode and writes nothing but protocol messages to stdout.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `scan` | none | the `scan --json` report |
+| `diagnose` | `id`: an id from `scan` (`server-N`) | the `diagnose --json` report |
+| `resources` | none | the `resources --json` report |
+
+```text
+claude mcp add mcp-scout -- mcp-scout mcp
+```
+
+```toml
+# ~/.codex/config.toml
+[mcp_servers.mcp-scout]
+command = "mcp-scout"
+args = ["mcp"]
+```
+
+- **Fixed scope.** The home and working directories are chosen once, at startup, from the process (or the operator's `--home` / `--cwd` flags). No tool argument can change them, and unknown arguments are rejected.
+- **Ids are snapshot-relative.** `server-N` is numbered afresh by every scan, so an id is valid only for the configuration it came from and **may change when the configuration changes**. If `diagnose` answers `no server with that id`, call `scan` again.
+- **Ids only.** `diagnose` does not accept configured names, so a remote caller cannot test whether a particular server exists.
+- **Errors are fixed texts.** A tool that fails returns a text-only error result (`isError: true`, one fixed text, no `structuredContent`): invalid arguments, unknown id, process table unavailable, report too large, or internal. Protocol errors are JSON-RPC errors whose text is fixed by code, including the MCP SDK's own: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params or tool not found (malformed `tools/call` parameters, such as `arguments` that is not an object), `-32022` unsupported protocol version, `-31000` server busy (an application-defined code, outside the JSON-RPC reserved range as MCP 2026-07-28 asks of new codes). Only the request id is carried back, plus, for an unsupported protocol version, the data the 2026-07-28 schema requires: `supported` (this server's versions) and `requested` (the version string the caller sent). That field is the one exception to never reflecting what the caller sent: it is returned only there, bounded by the 64 KiB frame limit, and adds nothing local. The message text stays fixed.
+- **Limits and overload.**
+
+  | Limit | Value | Checked | When it is exceeded |
+  |---|---|---|---|
+  | Input frame (one JSON-RPC line, including its newline) | 64 KiB | While reading, before the line is parsed | Dropped without being parsed or buffered; answered `-32600` when the request id is recoverable from its first 8 KiB. The connection stays open. |
+  | Tool arguments (`arguments`, re-serialized) | 1 KiB | After the request has been parsed, before the arguments are inspected | Tool error (invalid arguments) |
+  | Tool result (the complete serialized result: text and structured content together) | 1 MiB | After the diagnostic has run, before the result is sent | Tool error (report too large) |
+  | Requests in flight (read and not yet fully answered) | 8 | When a request is read, before any handler starts | Answered at once with `-31000 server busy; retry later`. A request keeps its slot, and its id stays in use (a repeat is `-32600`), until its response has been written to stdout in full, has failed to write, or has been discarded because the request was cancelled. This holds while stdout is blocked too. |
+  | Busy errors waiting to be written | 1 | Before the next line is read | No more input is read until it is written. A client that stops reading stdout therefore stops the server reading stdin (backpressure) instead of growing a queue. |
+  | Diagnostics running at once | 1 | When a diagnostic is about to start | Others wait in order. A request cancelled (`notifications/cancelled`) while it waits never starts. A started diagnostic runs to completion: its blocking file and process-table reads cannot be interrupted. |
+  | Cancellation cutoff | Start of the response's write | When a response's turn to be written comes | Responses are written one at a time, in order. A cancellation read before that point means the response is discarded and never sent, even if it was waiting behind a blocked stdout. Once the write has begun, the frame is written in full, never cut off part-way. Cancellations are read only while input is being read, so not while reading is paused for backpressure. |
+- **Transport.** stdio only, for local clients. ChatGPT can reach the same command through OpenAI's Secure MCP Tunnel (`--mcp-command "mcp-scout mcp"`); setting that up, and restricting which workspace members may use the tunnel, is the operator's job and is not part of this program. Anything returned that way is sent to and retained by OpenAI, and "no authentication" on the plugin relies on the tunnel association, not on end-user identity.
 
 ## What it does
 
@@ -133,11 +171,11 @@ A lint test (`tests/passive.rs`) fails if any other module uses the standard fil
 
 ## Performance
 
-Measured on one Windows 11 development machine with a Claude Code and a Codex installation (about a dozen configured servers, a few dozen running MCP processes), release build, 10-40 runs after warm-up. Your numbers will vary with configuration size, plugin caches and antivirus.
+The figures below were measured on the v0.1.0 CLI and were not re-measured for v0.2.0 (the diagnostic engine is unchanged; the MCP server adds startup cost only to `mcp-scout mcp`). Measured on one Windows 11 development machine with a Claude Code and a Codex installation (about a dozen configured servers, a few dozen running MCP processes), release build, 10-40 runs after warm-up. Your numbers will vary with configuration size, plugin caches and antivirus.
 
 | | |
 | --- | --- |
-| Executable size | 3.0 MiB (3,181,056 bytes) |
+| Executable size | 3.0 MiB (3,181,056 bytes) at v0.1.0; the v0.2.0 build is 5.8 MiB (6,116,864 bytes) because it adds the MCP SDK |
 | Startup (`--version`) | median 39 ms, p95 41 ms |
 | `scan` | median 0.40 s, p95 0.46 s |
 | `diagnose` | median 1.2 s |
@@ -167,7 +205,8 @@ cargo test --locked
 - **Claude.ai cloud connectors and anything not in the files above are invisible.** The effective set is reconstructed from files, not read from a running agent.
 - **Process matching** cannot see `docker run` images, wrapper scripts that rewrite arguments, or elevated/other-user command lines (reported as `unknown`). Servers that npm or another launcher re-executes under a different command line (`node ...\npx-cli.js ...`) match only as `warning`. Only effective definitions are matched, so a server started from another project shows as unconfigured. Process start times have one-second resolution: a reused pid started in the same second as its predecessor's child is not detected. Memory is working set; CPU is one ~200 ms sample.
 - **Identity heuristics** cover `npx`/`uvx`/`bunx`/`pnpm dlx`/`node`/`python` style launches and non-generic executables; other launchers compare by full arguments. A bare executable name versus a full path with the same file name is only a *warning*-level equivalence.
-- **Not implemented, by design for now:** process sharing, automatic repair, active probing, an MCP server interface.
+- **MCP server limits.** `mcp-scout mcp` is stdio only and has no authentication of its own: it relies on the operating-system process boundary, or, when exposed through a Secure MCP Tunnel, on the tunnel's association and permissions. One call runs at a time and at most eight are admitted. `resources` reads the host's live process table whatever `--home` and `--cwd` are, so a remote client receives host-wide process counts, runtime names and memory use. ChatGPT access was accepted on configuration-level evidence for a single-owner personal organization only; rejection of an unauthorized caller was not tested and a team workspace needs a separate review. Windows x64, built unsigned.
+- **Not implemented, by design for now:** process sharing, automatic repair, active probing, an HTTP listener.
 
 ## Unsupported or uncertain semantics
 

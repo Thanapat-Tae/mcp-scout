@@ -12,7 +12,9 @@
 use serde::Serialize;
 use std::path::PathBuf;
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[derive(
+    Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,
@@ -28,7 +30,7 @@ impl Agent {
     }
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum ScopeKind {
     Managed,
@@ -45,14 +47,14 @@ pub struct Scope {
     pub path: Option<String>,
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
     Stdio,
     Http,
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Active,
@@ -61,7 +63,7 @@ pub enum State {
 }
 
 /// A definition's place in the resolved configuration for the scanned directory.
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// The single authoritative definition of this name for the scanned directory.
@@ -73,7 +75,7 @@ pub enum Role {
 }
 
 /// Which configuration file a definition or source record came from (closed vocabulary).
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum SourceKind {
     ClaudeState,
@@ -91,7 +93,7 @@ pub enum SourceKind {
     Unspecified,
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum CredentialSite {
     Env,
@@ -134,7 +136,7 @@ impl Server {
     }
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// Observed directly on disk or in a config file.
@@ -145,7 +147,7 @@ pub enum Status {
     Unknown,
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Problem,
@@ -214,6 +216,15 @@ impl Msg {
 impl From<&'static str> for Msg {
     fn from(s: &'static str) -> Msg {
         Msg::new(s)
+    }
+}
+
+impl schemars::JsonSchema for Msg {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Msg".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <String as schemars::JsonSchema>::json_schema(generator)
     }
 }
 

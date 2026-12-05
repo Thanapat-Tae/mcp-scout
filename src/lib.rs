@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod checks;
 pub mod drift;
+pub mod mcp;
 pub mod model;
 pub mod parse;
 pub mod paths;
