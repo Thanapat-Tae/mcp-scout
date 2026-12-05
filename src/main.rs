@@ -1,8 +1,9 @@
-use anyhow::Result;
+use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use mcp_scout::checks::Env;
 use mcp_scout::model::Agent;
 use mcp_scout::paths::Context;
+use mcp_scout::public::{NoMatch, Selector};
 use mcp_scout::report;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,9 +40,21 @@ enum Cmd {
         #[arg(long)]
         agent: Option<AgentArg>,
     },
-    /// Explain one server: definitions, findings, running processes.
+    /// Explain one server (by the id shown by `scan`, or its exact configured name).
     Diagnose {
-        server: String,
+        /// An id or exact configured name; refused if it is one server's id and another's name.
+        #[arg(
+            value_name = "ID|NAME",
+            required_unless_present_any = ["id", "name"],
+            conflicts_with_all = ["id", "name"]
+        )]
+        server: Option<String>,
+        /// Select by the id shown by `scan` (`server-N`).
+        #[arg(long, value_name = "ID", conflicts_with = "name")]
+        id: Option<String>,
+        /// Select by the exact, case-sensitive configured name.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         #[arg(long)]
         agent: Option<AgentArg>,
     },
@@ -57,53 +70,90 @@ fn agents(a: Option<AgentArg>) -> Vec<Agent> {
     }
 }
 
-fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
-    let ctx = Context::detect(cli.home, cli.cwd)?;
-    let env = Env::from_process();
-    let json = |v: &dyn erased::Ser| -> Result<()> {
-        println!("{}", v.to_pretty()?);
-        Ok(())
+/// Every error text is fixed: nothing from the command line, configuration or system is echoed.
+type Fail = &'static str;
+
+const PROC_ERROR: Fail = "the process table is unavailable";
+const USAGE_ERROR: Fail = "invalid command line; run `mcp-scout --help` for usage";
+
+fn print_json(v: &impl serde::Serialize) -> Result<(), Fail> {
+    let s = serde_json::to_string_pretty(v).map_err(|_| "could not render the report")?;
+    println!("{s}");
+    Ok(())
+}
+
+fn run() -> Result<ExitCode, Fail> {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            // Help and version texts are static; parser errors quote the input, so they are
+            // replaced by a fixed message.
+            if matches!(
+                e.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                let _ = e.print();
+                return Ok(ExitCode::from(if e.use_stderr() { 2 } else { 0 }));
+            }
+            eprintln!("error: {USAGE_ERROR}");
+            return Ok(ExitCode::from(2));
+        }
     };
+    let ctx = Context::detect(cli.home, cli.cwd)
+        .map_err(|_| "cannot determine the home or working directory; pass --home and --cwd")?;
+    let env = Env::from_process();
     match cli.cmd {
         Cmd::Scan { agent } => {
-            let r = report::scan(&ctx, &env, &agents(agent));
+            let r = report::scan(&ctx, &env, &agents(agent)).report();
             if cli.json {
-                json(&r)?
+                print_json(&r)?
             } else {
-                print!("{}", report::render_scan(&r, &ctx.home))
+                print!("{}", report::render_scan(&r))
             }
         }
-        Cmd::Diagnose { server, agent } => {
-            let r = report::scan(&ctx, &env, &agents(agent));
-            let res = report::resources(&r.servers)?;
-            match report::diagnose(&r, &server, &res) {
-                Some(d) => {
+        Cmd::Diagnose {
+            server,
+            id,
+            name,
+            agent,
+        } => {
+            let selector = match (&server, &id, &name) {
+                (None, Some(i), None) => Selector::Id(i),
+                (None, None, Some(n)) => Selector::Name(n),
+                (Some(s), None, None) => Selector::Either(s),
+                _ => return Err(USAGE_ERROR),
+            };
+            let s = report::scan(&ctx, &env, &agents(agent));
+            let res = report::resources(&s).map_err(|_| PROC_ERROR)?;
+            match report::diagnose(&s, selector, &res) {
+                Ok(d) => {
                     if cli.json {
-                        json(&d)?
+                        print_json(&d)?
                     } else {
-                        print!("{}", report::render_diagnosis(&d, &ctx.home))
+                        print!("{}", report::render_diagnosis(&d))
                     }
                 }
-                None => {
-                    let sim = report::similar_names(&r, &server);
+                Err(NoMatch::Unknown) => {
                     eprintln!(
-                        "no server named `{server}` in the effective configuration{}",
-                        if sim.is_empty() {
-                            String::new()
-                        } else {
-                            format!("; similar: {}", sim.join(", "))
-                        }
+                        "error: no server with that id or name; run `mcp-scout scan` to list ids"
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+                Err(NoMatch::Ambiguous) => {
+                    eprintln!(
+                        "error: that selector is one server's id and another server's name; use --id or --name"
                     );
                     return Ok(ExitCode::from(2));
                 }
             }
         }
         Cmd::Resources => {
-            let r = report::scan(&ctx, &env, &agents(None));
-            let res = report::resources(&r.servers)?;
+            let s = report::scan(&ctx, &env, &agents(None));
+            let res = report::public_resources(&s, &report::resources(&s).map_err(|_| PROC_ERROR)?);
             if cli.json {
-                json(&res)?
+                print_json(&res)?
             } else {
                 print!("{}", report::render_resources(&res))
             }
@@ -112,22 +162,11 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-mod erased {
-    pub trait Ser {
-        fn to_pretty(&self) -> serde_json::Result<String>;
-    }
-    impl<T: serde::Serialize> Ser for T {
-        fn to_pretty(&self) -> serde_json::Result<String> {
-            serde_json::to_string_pretty(self)
-        }
-    }
-}
-
 fn main() -> ExitCode {
     match run() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {e}");
             ExitCode::from(1)
         }
     }

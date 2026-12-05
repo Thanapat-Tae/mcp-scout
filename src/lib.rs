@@ -7,5 +7,6 @@ pub mod model;
 pub mod parse;
 pub mod paths;
 pub mod procs;
-pub mod redact;
+pub mod public;
 pub mod report;
+pub mod safefs;

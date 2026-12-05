@@ -1,163 +1,366 @@
 //! OpenAI Codex adapter.
 //!
-//! Sources (read-only): `~/.codex/config.toml` (`[mcp_servers.*]`, `[plugins.*]`,
-//! trusted `[projects.*]`), `<trusted project>/.codex/config.toml`, and the
-//! plugin cache `~/.codex/plugins/cache/<marketplace>/<plugin>/<version>/`.
+//! Layers (read-only, via `safefs`), lowest to highest precedence: `$CODEX_HOME/config.toml`,
+//! then `.codex/config.toml` of every directory from the project root (nearest `.git`
+//! ancestor, else the working directory) down to the working directory — only when the
+//! directory is trusted. Trust is decided by the most specific `[projects."<dir>"]` entry
+//! that contains the working directory, so an explicit `untrusted` below a trusted parent
+//! wins. Tables are deep-merged key by key, so a project layer that only says
+//! `enabled = false` disables the user's definition. Plugins come from the merged `[plugins]`
+//! table and the plugin cache; the active cached version is `local`, else the highest SemVer
+//! precedence, never a timestamp.
+//!
+//! What is inferred rather than read from Codex state is listed in the README.
 
-use super::plugin_servers;
+use super::{add_servers, excluded, plugin_servers, read_toml, skipped, unknown};
 use crate::model::*;
-use crate::parse::{parse_server, servers_in};
-use crate::paths::Context;
-use serde_json::Value;
+use crate::paths::{Context, is_under, norm};
+use crate::safefs::{self, Kind};
+use serde_json::{Value, json};
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-fn read_toml(path: &Path, scan: &mut AgentScan) -> Option<Value> {
-    let found = path.is_file();
-    scan.sources.push(Source {
-        path: path.display().to_string(),
-        found,
-    });
-    if !found {
-        return None;
+fn merge(base: &mut Value, over: &Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(k) {
+                    Some(slot) => merge(slot, v),
+                    None => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (slot, v) => *slot = v.clone(),
     }
-    let parsed = std::fs::read_to_string(path)
-        .map_err(|e| e.kind().to_string())
-        .and_then(|t| {
-            toml::from_str::<toml::Value>(&t).map_err(|e| format!("invalid TOML ({})", e.message()))
-        })
-        .and_then(|t| serde_json::to_value(t).map_err(|e| e.to_string()));
-    match parsed {
-        Ok(v) => Some(v),
-        Err(why) => {
-            scan.findings.push(
-                Finding::problem(
-                    Status::Unknown,
-                    "unreadable-config",
-                    format!("could not read {}: {why}", path.display()),
-                )
-                .for_agent(Agent::Codex),
-            );
-            None
+}
+
+struct Layer {
+    cfg: Value,
+    scope: Scope,
+    source: SourceKind,
+}
+
+/// `[table]` merged across layers, remembering which layer last touched each entry.
+fn merged_table(
+    layers: &[Layer],
+    key: &str,
+    scan: &mut AgentScan,
+) -> Vec<(String, Value, Scope, SourceKind)> {
+    let mut out: Vec<(String, Value, Scope, SourceKind)> = vec![];
+    for l in layers {
+        match l.cfg.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(m)) => {
+                for (name, def) in m {
+                    match out.iter_mut().find(|e| &e.0 == name) {
+                        Some(e) => {
+                            merge(&mut e.1, def);
+                            e.2 = l.scope.clone();
+                            e.3 = l.source;
+                        }
+                        None => out.push((name.clone(), def.clone(), l.scope.clone(), l.source)),
+                    }
+                }
+            }
+            Some(_) => unknown(
+                scan,
+                "malformed-config",
+                "a Codex configuration table (`mcp_servers` or `plugins`) is not a table",
+            ),
         }
     }
+    out
+}
+
+// ---------- version selection ----------
+
+/// SemVer 2.0.0 parsing and precedence come from the `semver` crate.
+fn parse_semver(s: &str) -> Option<semver::Version> {
+    semver::Version::parse(s).ok()
+}
+
+/// Returns (index of the active version, whether the choice is a guess). `local` wins; then the
+/// highest SemVer precedence. Non-SemVer names, or a precedence tie (build metadata only), make
+/// the choice a guess.
+fn select_version(names: &[String]) -> (usize, bool) {
+    if let Some(i) = names.iter().position(|n| n == "local") {
+        return (i, false);
+    }
+    let parsed: Vec<Option<semver::Version>> = names.iter().map(|n| parse_semver(n)).collect();
+    let cmp = |i: usize, j: usize| match (&parsed[i], &parsed[j]) {
+        (Some(x), Some(y)) => x.cmp_precedence(y),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => names[i].cmp(&names[j]),
+    };
+    let best = (0..names.len())
+        .max_by(|&i, &j| cmp(i, j).then_with(|| names[i].cmp(&names[j])))
+        .unwrap_or(0);
+    let tie = (0..names.len()).any(|i| i != best && cmp(i, best) == Ordering::Equal);
+    (
+        best,
+        names.len() > 1 && (tie || parsed.iter().any(|p| p.is_none())),
+    )
+}
+
+/// Trust of `cwd`: the most specific `[projects]` entry containing it decides.
+fn trusted(projects: &serde_json::Map<String, Value>, cwd: &str) -> bool {
+    projects
+        .iter()
+        .map(|(k, p)| (k.trim_start_matches("\\\\?\\"), p))
+        .filter(|(k, _)| is_under(cwd, k))
+        .max_by_key(|(k, _)| norm(k).len())
+        .is_some_and(|(_, p)| p.get("trust_level").and_then(|t| t.as_str()) == Some("trusted"))
 }
 
 pub fn discover(ctx: &Context) -> AgentScan {
     let mut scan = AgentScan::new(Agent::Codex);
-    let codex_dir = ctx.home.join(".codex");
-    let cfg_path = codex_dir.join("config.toml");
-    let cfg = read_toml(&cfg_path, &mut scan);
-    scan.present = cfg.is_some() || codex_dir.is_dir();
-    let Some(cfg) = cfg else { return scan };
+    let user_file = ctx.codex_home.join("config.toml");
+    let user = read_toml(&user_file, SourceKind::CodexUserConfig, &mut scan);
+    scan.present =
+        user.is_some() || safefs::is_dir(&ctx.codex_home) || scan.sources.iter().any(|s| s.found);
+    let Some(user) = user else { return scan };
 
-    let mut servers = vec![];
-    for (name, def) in servers_in(
-        &serde_json::json!({ "mcp_servers": cfg.get("mcp_servers").cloned().unwrap_or(Value::Null) }),
-    ) {
-        servers.push(parse_server(
-            Agent::Codex,
-            &name,
-            Scope {
-                kind: ScopeKind::User,
-                path: None,
-            },
-            &cfg_path.display().to_string(),
-            def,
+    let empty = serde_json::Map::new();
+    let projects = match user.get("projects") {
+        Some(Value::Object(m)) => m,
+        Some(Value::Null) | None => &empty,
+        Some(_) => {
+            unknown(&mut scan, "malformed-config", "`projects` is not a table");
+            &empty
+        }
+    };
+    let cwd = ctx.cwd.display().to_string();
+    let here_trusted = trusted(projects, &cwd);
+    let root = ctx.project_root();
+
+    let mut layers = vec![Layer {
+        cfg: user.clone(),
+        scope: Scope {
+            kind: ScopeKind::User,
+            path: None,
+        },
+        source: SourceKind::CodexUserConfig,
+    }];
+    if here_trusted {
+        // Project root, then every directory down to the working directory.
+        let mut chain: Vec<&Path> = ctx
+            .cwd
+            .ancestors()
+            .take_while(|d| is_under(&d.display().to_string(), &root.display().to_string()))
+            .collect();
+        chain.reverse();
+        for d in chain {
+            let f = d.join(".codex").join("config.toml");
+            if let Some(cfg) = read_toml(&f, SourceKind::CodexProjectConfig, &mut scan) {
+                layers.push(Layer {
+                    cfg,
+                    scope: Scope {
+                        kind: ScopeKind::Project,
+                        path: Some(d.display().to_string()),
+                    },
+                    source: SourceKind::CodexProjectConfig,
+                });
+            }
+        }
+    }
+
+    let mut servers: Vec<Server> = vec![];
+    for (name, def, scope, source) in merged_table(&layers, "mcp_servers", &mut scan) {
+        if def.get("command").is_none() && def.get("url").is_none() {
+            scan.findings.push(
+                Finding::problem(
+                    Status::Unknown,
+                    "incomplete-definition",
+                    "configured (e.g. `enabled`) but no layer defines its command or url",
+                )
+                .for_name(Agent::Codex, &name),
+            );
+            continue;
+        }
+        add_servers(
+            &mut servers,
+            &mut scan,
+            &json!({ "mcp_servers": { name: def } }),
+            &scope,
+            source,
+            true,
+        );
+    }
+
+    // Trusted projects that do not contain the working directory: inventory only.
+    let others: Vec<PathBuf> = projects
+        .iter()
+        .filter(|(_, p)| p.get("trust_level").and_then(|t| t.as_str()) == Some("trusted"))
+        .map(|(k, _)| PathBuf::from(k.trim_start_matches("\\\\?\\")))
+        .filter(|t| !is_under(&cwd, &t.display().to_string()))
+        .collect();
+    for t in others {
+        let f = t.join(".codex").join("config.toml");
+        if let Some(cfg) = read_toml(&f, SourceKind::CodexProjectConfig, &mut scan) {
+            add_servers(
+                &mut servers,
+                &mut scan,
+                &json!({ "mcp_servers": cfg.get("mcp_servers").cloned().unwrap_or(Value::Null) }),
+                &Scope {
+                    kind: ScopeKind::Project,
+                    path: Some(t.display().to_string()),
+                },
+                SourceKind::CodexProjectConfig,
+                false,
+            );
+        }
+    }
+
+    plugins(ctx, &layers, &mut servers, &mut scan);
+    scan.servers = servers;
+    super::resolve(&mut scan);
+    scan
+}
+
+fn plugins(ctx: &Context, layers: &[Layer], servers: &mut Vec<Server>, scan: &mut AgentScan) {
+    let cache = ctx.codex_home.join("plugins").join("cache");
+    for (id, tbl, _, _) in merged_table(layers, "plugins", scan) {
+        let Some(t) = tbl.as_object() else {
+            excluded(scan, &id, "plugin entry is not a table");
+            unknown(scan, "malformed-config", "a `plugins` entry is not a table");
+            continue;
+        };
+        // Codex defaults `enabled` to true; only an explicit false disables.
+        if t.get("enabled").and_then(|e| e.as_bool()) == Some(false) {
+            excluded(scan, &id, "plugin disabled");
+            continue;
+        }
+        let (name, marketplace) = id.split_once('@').unwrap_or((&id, ""));
+        let base = cache.join(marketplace).join(name);
+        let versions: Vec<(String, PathBuf)> = match safefs::read_dir(&base) {
+            Ok(v) => v
+                .into_iter()
+                .filter(|(_, p)| safefs::kind(p) == Ok(Kind::Dir))
+                .collect(),
+            Err(_) => {
+                skipped(scan);
+                continue;
+            }
+        };
+        if versions.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = versions.iter().map(|(n, _)| n.clone()).collect();
+        let (pick, guess) = select_version(&names);
+        if versions.len() > 1 {
+            excluded(
+                scan,
+                &id,
+                Msg::new("{} other cached version(s) not selected").arg(versions.len() - 1),
+            );
+        }
+        if guess {
+            excluded(
+                scan,
+                &id,
+                "cached version names are not all distinct SemVer versions; the selected version follows Codex's observable rule but is not read from Codex state",
+            );
+            unknown(
+                scan,
+                "plugin-version-ambiguous",
+                "a plugin's active cached version could not be determined with certainty (see excluded items)",
+            );
+        }
+        servers.extend(plugin_servers(
+            &id,
+            &versions[pick].1,
+            ".codex-plugin/plugin.json",
+            scan,
         ));
     }
+}
 
-    // Project-level config only applies to projects marked trusted.
-    if let Some(projects) = cfg.get("projects").and_then(|p| p.as_object()) {
-        for (key, p) in projects {
-            if p.get("trust_level").and_then(|t| t.as_str()) != Some("trusted") {
-                continue;
-            }
-            let root = PathBuf::from(key.trim_start_matches("\\\\?\\"));
-            let f = root.join(".codex").join("config.toml");
-            if let Some(v) = read_toml(&f, &mut scan) {
-                for (name, def) in servers_in(
-                    &serde_json::json!({ "mcp_servers": v.get("mcp_servers").cloned().unwrap_or(Value::Null) }),
-                ) {
-                    let mut s = parse_server(
-                        Agent::Codex,
-                        &name,
-                        Scope {
-                            kind: ScopeKind::Project,
-                            path: Some(root.display().to_string()),
-                        },
-                        &f.display().to_string(),
-                        def,
-                    );
-                    s.applies_here = crate::paths::is_under(
-                        &ctx.cwd.display().to_string(),
-                        &root.display().to_string(),
-                    );
-                    servers.push(s);
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
     }
 
-    // Plugins: only enabled ones load; of several cached versions we can only guess.
-    if let Some(plugins) = cfg.get("plugins").and_then(|p| p.as_object()) {
-        let cache = codex_dir.join("plugins").join("cache");
-        for (id, p) in plugins {
-            let (name, marketplace) = id.split_once('@').unwrap_or((id, ""));
-            if p.get("enabled").and_then(|e| e.as_bool()) != Some(true) {
-                scan.excluded.push(ExcludedItem {
-                    agent: Agent::Codex,
-                    item: id.clone(),
-                    reason: "plugin disabled".into(),
-                });
-                continue;
-            }
-            let base = cache.join(marketplace).join(name);
-            let Ok(rd) = std::fs::read_dir(&base) else {
-                continue;
-            };
-            let mut versions: Vec<(std::time::SystemTime, PathBuf)> = rd
-                .flatten()
-                .filter(|e| e.path().is_dir())
-                .map(|e| {
-                    (
-                        e.metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::UNIX_EPOCH),
-                        e.path(),
-                    )
-                })
-                .collect();
-            versions.sort();
-            let Some((_, newest)) = versions.pop() else {
-                continue;
-            };
-            if !versions.is_empty() {
-                let old: Vec<String> = versions
-                    .iter()
-                    .map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
-                    .collect();
-                scan.excluded.push(ExcludedItem {
-                    agent: Agent::Codex,
-                    item: id.clone(),
-                    reason: format!(
-                        "older cached version(s) assumed obsolete: {}",
-                        old.join(", ")
-                    ),
-                });
-                scan.findings.push(
-                    Finding::info(Status::Unknown, "plugin-version-ambiguous", format!("{id}: {} cached versions; Codex's active one is not recorded, assumed newest ({})", versions.len() + 1, newest.file_name().unwrap().to_string_lossy()))
-                        .for_agent(Agent::Codex),
-                );
-            }
-            servers.extend(plugin_servers(
-                Agent::Codex,
-                id,
-                &newest,
-                ".codex-plugin/plugin.json",
-                &mut scan,
-            ));
-        }
+    #[test]
+    fn version_selection() {
+        assert_eq!(select_version(&n(&["1.0.0", "2.0.0"])), (1, false));
+        assert_eq!(select_version(&n(&["1.9.0", "1.10.0"])), (1, false));
+        assert_eq!(select_version(&n(&["9.0.0", "local"])), (1, false));
+        assert_eq!(select_version(&n(&["latest", "26.1.2"])), (1, true));
+        assert_eq!(select_version(&n(&["1.0.0", "1.0.0-beta"])), (0, false));
+        assert!(
+            select_version(&n(&["1.0.0+a", "1.0.0+b"])).1,
+            "build-only tie"
+        );
+        // Invalid build metadata is not SemVer: never selected, and the choice is a guess.
+        assert_eq!(
+            select_version(&n(&["1.0.0", "1.0.0-rc.1", "99.0.0+!"])),
+            (0, true)
+        );
     }
-    scan.servers = servers;
-    scan
+
+    #[test]
+    fn semver_precedence_follows_the_spec() {
+        // https://semver.org/#spec-item-11
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.0.1",
+            "1.1.0",
+            "2.0.0",
+        ];
+        for w in chain.windows(2) {
+            let (a, b) = (parse_semver(w[0]).unwrap(), parse_semver(w[1]).unwrap());
+            assert_eq!(a.cmp_precedence(&b), Ordering::Less, "{} < {}", w[0], w[1]);
+        }
+        for bad in [
+            "1.0",
+            "01.0.0",
+            "1.0.0-",
+            "1.0.0-01",
+            "v1.0.0",
+            "1.0.0-a..b",
+            "1.0.0+",
+            "99.0.0+!",
+        ] {
+            assert!(parse_semver(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            parse_semver("1.0.0+x")
+                .unwrap()
+                .cmp_precedence(&parse_semver("1.0.0").unwrap()),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn deep_merge_keeps_unmentioned_keys() {
+        let mut a = json!({"x": {"command": "a", "env": {"K": "1"}}});
+        merge(&mut a, &json!({"x": {"enabled": false, "env": {"L": "2"}}}));
+        assert_eq!(
+            a,
+            json!({"x": {"command": "a", "enabled": false, "env": {"K": "1", "L": "2"}}})
+        );
+    }
+
+    #[test]
+    fn most_specific_trust_entry_decides() {
+        let p =
+            json!({"C:\\a": {"trust_level":"trusted"}, "C:\\a\\b": {"trust_level":"untrusted"}});
+        let p = p.as_object().unwrap();
+        assert!(trusted(p, "C:\\a\\x"));
+        assert!(!trusted(p, "C:\\a\\b\\c"));
+        assert!(!trusted(p, "C:\\z"));
+    }
 }
