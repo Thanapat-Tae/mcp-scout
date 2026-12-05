@@ -85,14 +85,14 @@ fn labels_for(scans: &[AgentScan]) -> Labels {
     Labels::build(names.into_iter(), plugins.into_iter())
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Debug)]
 pub struct AgentInfo {
     pub agent: Agent,
     pub present: bool,
     pub sources: Vec<PublicSource>,
 }
 
-#[derive(Serialize, Debug, Default)]
+#[derive(Serialize, schemars::JsonSchema, Debug, Default)]
 pub struct Summary {
     /// Effective definitions by state (one per name per agent).
     pub servers_active: usize,
@@ -105,7 +105,7 @@ pub struct Summary {
     pub unknown: usize,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Debug)]
 pub struct Report {
     pub schema_version: u32,
     pub agents: Vec<AgentInfo>,
@@ -183,7 +183,7 @@ impl Scan {
     }
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Debug)]
 pub struct Diagnosis {
     pub name: String,
     /// The definitions that are in effect for the scanned directory.

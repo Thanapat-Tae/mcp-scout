@@ -56,6 +56,34 @@ Notes
   VERIFIED identical in both agents (expected duplication): server-3
 ```
 
+## Use as an MCP server
+
+`mcp-scout mcp` serves the same three diagnostics as read-only MCP tools over **stdio** (no listener, no network). It is the CLI's output boundary on another channel: only opaque ids, counts and fixed vocabulary leave the process; no names, paths, arguments, URLs or environment or header values. It has no `--json` mode and writes nothing but protocol messages to stdout.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `scan` | none | the `scan --json` report |
+| `diagnose` | `id`: an id from `scan` (`server-N`) | the `diagnose --json` report |
+| `resources` | none | the `resources --json` report |
+
+```text
+claude mcp add mcp-scout -- mcp-scout mcp
+```
+
+```toml
+# ~/.codex/config.toml
+[mcp_servers.mcp-scout]
+command = "mcp-scout"
+args = ["mcp"]
+```
+
+- **Fixed scope.** The home and working directories are chosen once, at startup, from the process (or the operator's `--home` / `--cwd` flags). No tool argument can change them, and unknown arguments are rejected.
+- **Ids are snapshot-relative.** `server-N` is numbered afresh by every scan, so an id is valid only for the configuration it came from and **may change when the configuration changes**. If `diagnose` answers `no server with that id`, call `scan` again.
+- **Ids only.** `diagnose` does not accept configured names, so a remote caller cannot test whether a particular server exists.
+- **Errors are fixed texts**: `invalid_arguments`, `unknown_server`, `process_table_unavailable`, `report_too_large`, `internal` (each with `structuredContent: {"error": code}`). Protocol errors answered by the MCP SDK (unknown method, malformed request) are fixed too; the one thing the SDK reflects is a protocol version string the caller itself sent.
+- **Limits.** Arguments over 1 KiB and results over 1 MiB are refused; one diagnostic runs at a time.
+- **Transport.** stdio only, for local clients. ChatGPT can reach the same command through OpenAI's Secure MCP Tunnel (`--mcp-command "mcp-scout mcp"`); setting that up, and restricting which workspace members may use the tunnel, is the operator's job and is not part of this program. Anything returned that way is sent to and retained by OpenAI, and "no authentication" on the plugin relies on the tunnel association, not on end-user identity.
+
 ## What it does
 
 ### Evidence levels
@@ -167,7 +195,7 @@ cargo test --locked
 - **Claude.ai cloud connectors and anything not in the files above are invisible.** The effective set is reconstructed from files, not read from a running agent.
 - **Process matching** cannot see `docker run` images, wrapper scripts that rewrite arguments, or elevated/other-user command lines (reported as `unknown`). Servers that npm or another launcher re-executes under a different command line (`node ...\npx-cli.js ...`) match only as `warning`. Only effective definitions are matched, so a server started from another project shows as unconfigured. Process start times have one-second resolution: a reused pid started in the same second as its predecessor's child is not detected. Memory is working set; CPU is one ~200 ms sample.
 - **Identity heuristics** cover `npx`/`uvx`/`bunx`/`pnpm dlx`/`node`/`python` style launches and non-generic executables; other launchers compare by full arguments. A bare executable name versus a full path with the same file name is only a *warning*-level equivalence.
-- **Not implemented, by design for now:** process sharing, automatic repair, active probing, an MCP server interface.
+- **Not implemented, by design for now:** process sharing, automatic repair, active probing.
 
 ## Unsupported or uncertain semantics
 

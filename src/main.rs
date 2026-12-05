@@ -60,6 +60,8 @@ enum Cmd {
     },
     /// Show running MCP server processes and their resource use.
     Resources,
+    /// Serve the three diagnostics as read-only MCP tools over stdio.
+    Mcp,
 }
 
 fn agents(a: Option<AgentArg>) -> Vec<Agent> {
@@ -105,6 +107,13 @@ fn run() -> Result<ExitCode, Fail> {
         .map_err(|_| "cannot determine the home or working directory; pass --home and --cwd")?;
     let env = Env::from_process();
     match cli.cmd {
+        Cmd::Mcp => {
+            // stdout belongs to the protocol; there is no text or JSON mode.
+            if cli.json {
+                return Err(USAGE_ERROR);
+            }
+            mcp_scout::mcp::serve_stdio(ctx, env)?;
+        }
         Cmd::Scan { agent } => {
             let r = report::scan(&ctx, &env, &agents(agent)).report();
             if cli.json {

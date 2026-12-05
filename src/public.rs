@@ -162,7 +162,7 @@ fn known_program(p: &str) -> Option<&'static str> {
     KNOWN_PROGRAMS.iter().find(|k| **k == c).copied()
 }
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProgramKind {
     /// Name resolved through PATH.
@@ -190,7 +190,7 @@ fn program_kind(p: &str) -> ProgramKind {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct Launch {
     /// Shown only for well-known runtimes/launchers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,7 +199,7 @@ pub struct Launch {
     pub arguments: usize,
 }
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Scheme {
     Http,
@@ -207,13 +207,13 @@ pub enum Scheme {
     Other,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct Endpoint {
     pub scheme: Scheme,
     pub loopback: bool,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct PublicServer {
     pub agent: Agent,
     pub name: String,
@@ -273,13 +273,13 @@ pub fn server(s: &Server, labels: &Labels) -> PublicServer {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct PublicRef {
     pub agent: Agent,
     pub name: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct PublicFinding {
     pub status: Status,
     pub severity: Severity,
@@ -308,7 +308,7 @@ pub fn finding(f: &Finding, labels: &Labels) -> PublicFinding {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct PublicExcluded {
     pub agent: Agent,
     pub item: String,
@@ -323,13 +323,13 @@ pub fn excluded(e: &ExcludedItem, labels: &Labels) -> PublicExcluded {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct PublicSource {
     pub kind: SourceKind,
     pub found: bool,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct PublicTree {
     pub pid: u32,
     /// Shown only for well-known runtimes/launchers.
@@ -366,7 +366,7 @@ pub fn tree(t: &McpTree, labels: &Labels) -> PublicTree {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, schemars::JsonSchema, Clone, Debug)]
 pub struct PublicResources {
     pub trees: Vec<PublicTree>,
     pub total_rss_mb: f64,
