@@ -91,9 +91,10 @@ fn argument_values_are_case_sensitive() {
 fn flag_names_are_case_sensitive() {
     let s = [srv(
         "a",
-        json!({"command":"node","args":[r"C:\x\agent.js","-v","--Token=${T}"]}),
+        json!({"command":"node","args":[r"C:\x\agent.js","-v","--Token=abc"]}),
     )];
-    // Positive controls: the template matches any value, in either form.
+    // Positive controls: the exact flags, in either form. (A template would cap the match
+    // at `warning`; see tests/review5.rs.)
     assert!(verified(
         &s,
         &["node", r"C:\x\agent.js", "-v", "--Token=abc"]
@@ -142,10 +143,12 @@ fn executable_extension_is_significant() {
         let c = conf(&abs, &[other]).0;
         assert_eq!(c, Some(Status::Warning), "{other}");
     }
-    // No extension configured: Windows' own executable extensions resolve it.
+    // No extension configured: the file Windows would resolve it to is not evidence (fifth
+    // review); only the name as configured verifies.
     let bare_abs = [srv("t", json!({"command":r"C:\tools\srv"}))];
-    assert!(verified(&bare_abs, &[r"C:\tools\srv.exe"]));
-    assert!(verified(&bare_abs, &[r"C:\tools\srv.cmd"]));
+    assert!(verified(&bare_abs, &[r"C:\tools\srv"]));
+    assert!(!verified(&bare_abs, &[r"C:\tools\srv.exe"]));
+    assert!(!verified(&bare_abs, &[r"C:\tools\srv.cmd"]));
     assert!(!verified(&bare_abs, &[r"C:\tools\srv.ps1"]));
 
     let named = [srv("t", json!({"command":"tool.cmd","args":["serve"]}))];
@@ -154,7 +157,7 @@ fn executable_extension_is_significant() {
     assert!(!verified(&named, &[r"C:\bin\tool.exe", "serve"]));
     assert!(!verified(&named, &["tool.exe", "serve"]));
     let plain = [srv("t", json!({"command":"tool","args":["serve"]}))];
-    assert!(verified(&plain, &[r"C:\bin\tool.exe", "serve"]));
+    assert!(!verified(&plain, &[r"C:\bin\tool.exe", "serve"]));
     assert!(verified(&plain, &["tool", "serve"]));
     assert!(!verified(&plain, &[r"C:\bin\tool.ps1", "serve"]));
     assert!(!verified(&plain, &[r"C:\bin\toolx.exe", "serve"]));

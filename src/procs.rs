@@ -101,7 +101,7 @@ pub fn snapshot() -> anyhow::Result<Vec<RawProc>> {
         .collect())
 }
 
-/// Matches `*` for an argument whose value is only known at launch (`${VAR}`).
+/// Matches any value for an argument only known at launch (an unresolved template).
 const ANY: &str = "\u{0}any";
 
 /// What a process must show to count as this server (raw, internal).
@@ -116,6 +116,9 @@ struct Matcher {
     /// (`launch_tokens`). Only these decide `verified`; `identity` is a heuristic.
     program: String,
     args: Vec<String>,
+    /// The launch contains an unresolved environment template, so no process can be shown to
+    /// run it exactly: such a match is at most a `warning`.
+    templated: bool,
 }
 
 /// Substitutes the plugin-root template the agent would substitute at launch.
@@ -143,7 +146,7 @@ fn norm_tok(s: &str) -> String {
 
 /// Exact-launch tokens: `--flag=value` split into `--flag`, `value`; absolute paths compared
 /// as paths (Windows paths are case-insensitive); every other flag name and value verbatim.
-/// With `templates`, a part containing `${` (filled in at launch) matches any value.
+/// With `templates`, a part containing a template (filled in at launch) matches any value.
 fn launch_tokens(args: &[String], templates: bool) -> Vec<String> {
     let mut out = vec![];
     for a in args {
@@ -152,7 +155,7 @@ fn launch_tokens(args: &[String], templates: bool) -> Vec<String> {
             _ => vec![a.as_str()],
         };
         for t in parts {
-            out.push(if templates && t.contains("${") {
+            out.push(if templates && is_template(t) {
                 ANY.to_string()
             } else if looks_absolute(t) {
                 norm(t)
@@ -162,6 +165,17 @@ fn launch_tokens(args: &[String], templates: bool) -> Vec<String> {
         }
     }
     out
+}
+
+/// An environment template left for launch time: `${VAR}` / `${VAR:-default}` (agent syntax)
+/// or `%VAR%` (cmd syntax).
+fn is_template(t: &str) -> bool {
+    let parts: Vec<&str> = t.split('%').collect();
+    t.contains("${")
+        || (parts.len() >= 3
+            && parts[1..parts.len() - 1]
+                .iter()
+                .any(|v| !v.is_empty() && !v.contains(char::is_whitespace)))
 }
 
 /// Heuristic tokens (case-folded) with `--flag=value` split into `--flag`, `value`.
@@ -189,6 +203,7 @@ fn matcher(s: &Server) -> Option<Matcher> {
     let id = identity(&sig)?;
     let program_identity = !crate::drift::is_generic(&sig.base);
     let args = launch_tokens(&l.args, true);
+    let templated = is_template(&l.program) || l.args.iter().any(|a| is_template(a));
     Some(Matcher {
         server: ServerRef {
             agent: s.agent,
@@ -199,6 +214,7 @@ fn matcher(s: &Server) -> Option<Matcher> {
         program_identity,
         program: l.program,
         args,
+        templated,
     })
 }
 
@@ -225,13 +241,12 @@ fn proc_tokens(p: &RawProc) -> Vec<String> {
     split_pairs(p.cmd.iter().map(|a| norm_tok(a)))
 }
 
-/// Extensions Windows tries when a program is named without one.
-const EXEC_EXTS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
-
-/// The running program is the configured one. An absolute path names one file; a relative
-/// path must appear as configured; a bare name may run from any directory. The extension is
-/// part of the name: only a name configured without one matches the file Windows would
-/// resolve it to. Names compare case-insensitively, as Windows file names do.
+/// The running program is exactly the configured one. An absolute path names one file; a
+/// relative path must appear as configured; a bare name may run from any directory. The
+/// extension is part of the name and is never added or swapped: which file Windows resolves
+/// an extension-less name to depends on `PATHEXT` and directory contents a passive scan does
+/// not see, so that resolution is not evidence. Names compare case-insensitively, as Windows
+/// file names do.
 fn same_program(configured: &str, running: &str) -> bool {
     let (want, have) = if looks_absolute(configured) {
         (norm(configured), norm(running))
@@ -243,8 +258,6 @@ fn same_program(configured: &str, running: &str) -> bool {
         (configured.to_lowercase(), base.to_lowercase())
     };
     have == want
-        || (!EXEC_EXTS.iter().any(|e| want.ends_with(e))
-            && EXEC_EXTS.iter().any(|e| have == format!("{want}{e}")))
 }
 
 /// The process runs exactly the configured launch.
@@ -261,11 +274,12 @@ fn exact_launch(m: &Matcher, p: &RawProc) -> bool {
         && m.args.iter().zip(&have).all(|(w, t)| w == ANY || w == t)
 }
 
-/// `verified` only for the exact launch under the server's own agent; a `warning` when the
-/// server's identity merely appears in the command line.
+/// `verified` only for the exact, fully resolved launch under the server's own agent; a
+/// `warning` when a template stands in for part of it or the server's identity merely appears
+/// in the command line.
 fn match_level(m: &Matcher, p: &RawProc, toks: &[String], owner: Option<Agent>) -> Option<Status> {
     if exact_launch(m, p) {
-        return Some(if owner == Some(m.server.agent) {
+        return Some(if owner == Some(m.server.agent) && !m.templated {
             Status::Verified
         } else {
             Status::Warning
