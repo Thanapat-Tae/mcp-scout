@@ -191,6 +191,8 @@ Validation and engine failures are tool execution errors (`isError: true`), so t
 
 *Revised after the review of `cac3d8f`:* an unsupported-protocol-version error (`-32022`) carries the data the 2026-07-28 schema requires, `{supported, requested}`. `requested` is the version string the caller sent. It is the single, narrowly scoped exception to never reflecting caller input: it is required by the protocol, returned only in that field, bounded by the frame limit, and carries nothing local; the message stays fixed and any other data is dropped. The busy error is `-31000`, an application-defined code outside the JSON-RPC reserved range (MCP 2026-07-28: new implementations should not use `-32000` to `-32019`, and `-32020` to `-32099` belong to the specification). Cancellation is handled at the transport boundary rather than by the SDK, so a cancelled request keeps its in-flight slot until its response has been discarded unwritten.
 
+*Revised after the review of `b80af9a`:* a request's id and slot are now held until its response has been written in full, has failed to write, or has been discarded, not merely until the response is handed to the writer, so a duplicate id is refused (`-32600`) while the response waits behind a blocked stdout. The cancellation cutoff is the start of the response's write: responses are written one at a time, and one whose request was cancelled before its turn comes is dropped unwritten; a frame whose write has begun is always completed.
+
 | Code | Text | When |
 |---|---|---|
 | `invalid_arguments` | `invalid arguments; see the tool's input schema` | Wrong type, unknown key, oversize, or pattern mismatch |

@@ -17,17 +17,22 @@
 //! * an input line (one JSON-RPC message) is at most [`MAX_FRAME_BYTES`]; a longer one is
 //!   dropped unparsed, without buffering it, and answered `Invalid request` when its id is
 //!   recoverable;
-//! * at most [`MAX_IN_FLIGHT`] requests are admitted at a time. A request holds its slot from
-//!   the moment it is read until its response has been written to stdout or, if the client
-//!   cancelled it, discarded. Others get the fixed busy error at once;
+//! * at most [`MAX_IN_FLIGHT`] requests are admitted at a time. A request holds its slot, and
+//!   its id stays in use (a repeat is `Invalid request`), from the moment it is read until its
+//!   response has been written to stdout in full, has failed to write, or, if the client
+//!   cancelled it, has been discarded. Others get the fixed busy error at once;
 //! * while that busy error cannot be written (stdout is not being read), no further input is
 //!   read, so a client that stops reading meets backpressure instead of growing the queue;
 //! * cancellation is handled at this boundary, not by the SDK, so that every response the
 //!   SDK holds still counts against the limit. A cancelled request that is still waiting for
-//!   the single diagnostic slot never starts; whatever its handler returns is discarded
-//!   unwritten when it reaches the transport, and only then is its slot free. A diagnostic
-//!   that has started runs to completion (the blocking work cannot be interrupted), keeping
-//!   its slot until it ends. A request id stays in use until then;
+//!   the single diagnostic slot never starts. A diagnostic that has started runs to
+//!   completion (the blocking work cannot be interrupted), keeping its slot until it ends;
+//! * the cancellation cutoff is the start of the response's write. Responses are written one
+//!   at a time, in order; a cancellation read before a response's turn to be written comes
+//!   (including while it waits behind a blocked stdout) means it is discarded unwritten. Once
+//!   its write has begun, the frame is written in full: a frame is never cut off part-way,
+//!   and a later cancellation has no effect. A cancellation is acted on only once it is read,
+//!   so not while input reading is paused for backpressure;
 //! * a tool result, text and structured content together, is at most [`MAX_RESULT_BYTES`].
 //!
 //! Every JSON-RPC error that leaves the process, including the SDK's own, carries a fixed
@@ -57,7 +62,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -433,11 +438,15 @@ struct Admitted {
 struct Bounded<T: Transport<RoleServer>> {
     inner: T,
     slots: Arc<Semaphore>,
-    /// Each admitted request whose response has not yet reached [`Bounded::send`]. The SDK
-    /// hands every response of an admitted request to `send`, as it never sees the client's
-    /// cancellations (they are handled here), so a slot is held for exactly as long as the
-    /// handler runs and its response exists.
-    admitted: HashMap<RequestId, Admitted>,
+    /// Each admitted request whose response has not yet been written in full or discarded.
+    /// The SDK hands every response of an admitted request to [`Bounded::send`], as it never
+    /// sees the client's cancellations (they are handled here). An entry, and with it the
+    /// request's id and slot, is released only once that response's write has finished
+    /// (successfully or not) or the response has been discarded.
+    admitted: Arc<Mutex<HashMap<RequestId, Admitted>>>,
+    /// The responses' turn to be written: one at a time, in order. Taking the turn is the
+    /// cancellation cutoff (see [`Bounded::send`]).
+    turn: Arc<tokio::sync::Mutex<()>>,
     /// A refusal still being written. No input is read until it is out.
     refusal: Option<Refusal<T::Error>>,
 }
@@ -447,9 +456,16 @@ impl<T: Transport<RoleServer>> Bounded<T> {
         Bounded {
             inner,
             slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-            admitted: HashMap::new(),
+            admitted: Arc::default(),
+            turn: Arc::default(),
             refusal: None,
         }
+    }
+
+    /// The cancellation of an admitted request whose response is still pending.
+    fn cancel_of(&self, id: &RequestId) -> Option<CancellationToken> {
+        let admitted = self.admitted.lock().unwrap();
+        admitted.get(id).map(|a| a.cancel.clone())
     }
 
     /// Admits a request, or returns the error it is refused with.
@@ -457,8 +473,10 @@ impl<T: Transport<RoleServer>> Bounded<T> {
         let JsonRpcMessage::Request(r) = msg else {
             return None;
         };
-        // A repeated id would let two handlers share one slot and one cancellation.
-        if self.admitted.contains_key(&r.id) {
+        // A repeated id would let two requests share one slot and one cancellation. An id
+        // stays in use until its response has been written or discarded.
+        let mut admitted = self.admitted.lock().unwrap();
+        if admitted.contains_key(&r.id) {
             return Some((
                 r.id.clone(),
                 ErrorData::invalid_request("Invalid request", None),
@@ -468,7 +486,7 @@ impl<T: Transport<RoleServer>> Bounded<T> {
             Ok(slot) => {
                 let cancel = CancellationToken::new();
                 r.request.extensions_mut().insert(Cancel(cancel.clone()));
-                self.admitted.insert(
+                admitted.insert(
                     r.id.clone(),
                     Admitted {
                         _slot: slot,
@@ -500,19 +518,28 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Bounded<T> {
             JsonRpcMessage::Error(e) => e.id.as_ref(),
             _ => None,
         };
-        let admitted = id.and_then(|id| self.admitted.remove(id));
-        // A cancelled request is never answered: its response is discarded here, which is
-        // also where its slot is freed.
-        let write = match &admitted {
-            Some(a) if a.cancel.is_cancelled() => None,
-            _ => Some(self.inner.send(item)),
-        };
+        // The response of an admitted request, with that request's cancellation.
+        let pending = id.and_then(|id| Some((id.clone(), self.cancel_of(id)?)));
+        let (admitted, turn) = (self.admitted.clone(), self.turn.clone());
+        // Nothing is written until this is polled (the SDK's writer takes its lock first).
+        let write = self.inner.send(item);
         async move {
-            let written = match write {
-                Some(write) => write.await,
-                None => Ok(()),
+            let Some((id, cancel)) = pending else {
+                return write.await;
             };
-            drop(admitted);
+            let written = {
+                let _turn = turn.lock().await;
+                // The cancellation cutoff. A request cancelled before its response's turn
+                // comes is never answered: the frame is dropped unwritten. From here on the
+                // frame is written in full; it is never abandoned part-way.
+                if cancel.is_cancelled() {
+                    Ok(())
+                } else {
+                    write.await
+                }
+            };
+            // Written, failed or discarded: the id and the slot are free again.
+            admitted.lock().unwrap().remove(&id);
             written
         }
     }
@@ -533,15 +560,16 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Bounded<T> {
             }
             if let JsonRpcMessage::Notification(n) = &msg
                 && let ClientNotification::CancelledNotification(c) = &n.notification
-                && let Some(a) = c
+                && let Some(cancel) = c
                     .params
                     .request_id
                     .as_ref()
-                    .and_then(|id| self.admitted.get(id))
+                    .and_then(|id| self.cancel_of(id))
             {
                 // Not passed on: the SDK would discard the response itself, out of sight of
-                // the slot accounting. The response is discarded in `send` instead.
-                a.cancel.cancel();
+                // the slot accounting. The response is discarded in `send` instead, if its
+                // write has not yet begun.
+                cancel.cancel();
                 continue;
             }
             return Some(msg);
@@ -917,11 +945,47 @@ mod tests {
         c.write = writer.await.unwrap();
     }
 
-    /// An inner transport that yields scripted input and records what is written.
-    struct Scripted {
-        input: std::collections::VecDeque<ClientJsonRpcMessage>,
-        written: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// A scripted inner transport: input is queued by the test, and writes behave like the
+    /// SDK's stdio writer (one at a time, under a lock, nothing written before the returned
+    /// future is polled). A result frame, once its transmission has begun, waits for
+    /// `stdout` permits (a blocked stdout); a frame with the id `"fail"` fails to write.
+    struct Wire {
+        input: std::sync::Mutex<std::collections::VecDeque<ClientJsonRpcMessage>>,
+        begun: std::sync::Mutex<Vec<Value>>,
+        written: std::sync::Mutex<Vec<Value>>,
+        writer: tokio::sync::Mutex<()>,
+        stdout: Semaphore,
     }
+
+    impl Wire {
+        fn new(stdout_permits: usize) -> Arc<Wire> {
+            Arc::new(Wire {
+                input: Default::default(),
+                begun: Default::default(),
+                written: Default::default(),
+                writer: Default::default(),
+                stdout: Semaphore::new(stdout_permits),
+            })
+        }
+        fn push(&self, v: Value) {
+            let m = serde_json::from_value::<ClientJsonRpcMessage>(v).unwrap();
+            self.input.lock().unwrap().push_back(m);
+        }
+        fn written(&self) -> Vec<Value> {
+            self.written.lock().unwrap().clone()
+        }
+        async fn until_begun(&self, n: usize) {
+            for _ in 0..1000 {
+                if self.begun.lock().unwrap().len() >= n {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("transmission did not begin");
+        }
+    }
+
+    struct Scripted(Arc<Wire>);
 
     impl Transport<RoleServer> for Scripted {
         type Error = std::io::Error;
@@ -930,30 +994,47 @@ mod tests {
             item: ServerJsonRpcMessage,
         ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
             let v = serde_json::to_value(&item).unwrap();
-            self.written.lock().unwrap().push(v);
-            std::future::ready(Ok(()))
+            let wire = self.0.clone();
+            async move {
+                let _writer = wire.writer.lock().await;
+                if v.get("result").is_some() {
+                    wire.begun.lock().unwrap().push(v.clone());
+                    wire.stdout.acquire().await.unwrap().forget();
+                }
+                if v["id"] == "fail" {
+                    return Err(std::io::Error::other("broken pipe"));
+                }
+                wire.written.lock().unwrap().push(v);
+                Ok(())
+            }
         }
         async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
-            self.input.pop_front()
+            self.0.input.lock().unwrap().pop_front()
         }
         async fn close(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
     }
 
+    fn ping(id: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"ping"})
+    }
+    fn cancel(id: Value) -> Value {
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
+    }
+    fn result(id: Value) -> ServerJsonRpcMessage {
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":id,"result":{}})).unwrap()
+    }
+    fn invalid_request(id: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid request"}})
+    }
+
     #[tokio::test]
     async fn a_cancelled_request_holds_its_slot_until_its_response_is_disposed() {
-        let msg = |v: Value| serde_json::from_value::<ClientJsonRpcMessage>(v).unwrap();
-        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut b = Bounded::new(Scripted {
-            input: [
-                msg(json!({"jsonrpc":"2.0","id":1,"method":"ping"})),
-                msg(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
-                    "params":{"requestId":1}})),
-            ]
-            .into(),
-            written: written.clone(),
-        });
+        let wire = Wire::new(Semaphore::MAX_PERMITS);
+        let mut b = Bounded::new(Scripted(wire.clone()));
+        wire.push(ping(json!(1)));
+        wire.push(cancel(json!(1)));
         // The handler runs and returns: its response now exists, but is not yet disposed of.
         drop(b.receive().await.unwrap());
         while b.receive().await.is_some() {}
@@ -963,28 +1044,83 @@ mod tests {
             "the cancelled request's response still counts against the budget"
         );
         // The same id again, while that response is undisposed.
-        b.inner
-            .input
-            .push_back(msg(json!({"jsonrpc":"2.0","id":1,"method":"ping"})));
+        wire.push(ping(json!(1)));
         while b.receive().await.is_some() {}
-        let refused = written.lock().unwrap().clone();
         assert_eq!(
-            refused,
-            [json!({"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid request"}})],
+            wire.written(),
+            [invalid_request(json!(1))],
             "an id stays in use until its response is disposed of"
         );
         // The response arrives: it is discarded unwritten, and only then is the slot free.
-        let response = serde_json::from_value::<ServerJsonRpcMessage>(
-            json!({"jsonrpc":"2.0","id":1,"result":{}}),
-        )
-        .unwrap();
-        b.send(response).await.unwrap();
+        b.send(result(json!(1))).await.unwrap();
         assert_eq!(
-            written.lock().unwrap().len(),
+            wire.written().len(),
             1,
             "a cancelled request is never answered"
         );
         assert_eq!(b.slots.available_permits(), MAX_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn an_id_stays_in_use_and_cancellable_until_its_response_is_transmitted() {
+        // stdout is blocked: no result frame completes until permits are added.
+        let wire = Wire::new(0);
+        let mut b = Bounded::new(Scripted(wire.clone()));
+        wire.push(ping(json!(1)));
+        wire.push(ping(json!(2)));
+        drop(b.receive().await.unwrap());
+        drop(b.receive().await.unwrap());
+        // Response 1 begins transmitting and blocks; response 2 waits behind it.
+        let first = tokio::spawn(b.send(result(json!(1))));
+        let second = tokio::spawn(b.send(result(json!(2))));
+        wire.until_begun(1).await;
+        // Read while 1 is still being written: a cancel of 2 (not yet transmitting) is
+        // honoured; a cancel of 1 comes too late to stop a frame already begun; a request
+        // reusing id 1 is refused, and that refusal itself waits for stdout.
+        wire.push(cancel(json!(2)));
+        wire.push(cancel(json!(1)));
+        wire.push(ping(json!(1)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), b.receive())
+                .await
+                .is_err(),
+            "a request reusing a pending id must not be admitted"
+        );
+        assert_eq!(b.slots.available_permits(), MAX_IN_FLIGHT - 2);
+        wire.stdout.add_permits(Semaphore::MAX_PERMITS);
+        assert!(b.receive().await.is_none());
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(
+            wire.written(),
+            [
+                json!({"jsonrpc":"2.0","id":1,"result":{}}),
+                invalid_request(json!(1))
+            ],
+            "1 is written in full; 2, cancelled before transmission began, never is"
+        );
+        assert_eq!(wire.begun.lock().unwrap().len(), 1);
+        // Both responses are disposed of: their slots and ids are free for reuse.
+        assert_eq!(b.slots.available_permits(), MAX_IN_FLIGHT);
+        wire.push(ping(json!(1)));
+        wire.push(ping(json!(2)));
+        assert!(b.receive().await.is_some());
+        assert!(b.receive().await.is_some());
+        assert_eq!(b.slots.available_permits(), MAX_IN_FLIGHT - 2);
+        assert_eq!(wire.written().len(), 2, "neither reuse is refused");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_frees_the_slot_and_the_id() {
+        let wire = Wire::new(Semaphore::MAX_PERMITS);
+        let mut b = Bounded::new(Scripted(wire.clone()));
+        wire.push(ping(json!("fail")));
+        drop(b.receive().await.unwrap());
+        assert!(b.send(result(json!("fail"))).await.is_err());
+        assert_eq!(b.slots.available_permits(), MAX_IN_FLIGHT);
+        wire.push(ping(json!("fail")));
+        assert!(b.receive().await.is_some(), "the id is free again");
+        assert!(wire.written().is_empty());
     }
 
     #[tokio::test]
