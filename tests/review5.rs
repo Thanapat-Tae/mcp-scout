@@ -95,8 +95,8 @@ fn inferred_executable_resolution_is_not_verified() {
 #[test]
 fn the_exact_configured_program_is_verified() {
     for (configured, running) in [
-        (r"C:\t\srv.cmd", r"C:\t\srv.cmd"),
-        (r"C:\t\srv.cmd", r"c:\T\SRV.CMD"),
+        (r"C:\t\srv.com", r"C:\t\srv.com"),
+        (r"C:\t\srv.com", r"c:\T\SRV.COM"),
         (r"C:\t\srv", r"C:\t\srv"),
         ("tool.exe", r"C:\bin\tool.exe"),
         ("tool.exe", "TOOL.EXE"),

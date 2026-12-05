@@ -116,9 +116,9 @@ struct Matcher {
     /// (`launch_tokens`). Only these decide `verified`; `identity` is a heuristic.
     program: String,
     args: Vec<String>,
-    /// The launch contains an unresolved environment template, so no process can be shown to
-    /// run it exactly: such a match is at most a `warning`.
-    templated: bool,
+    /// What actually runs is not fixed by the configuration: it contains an unresolved
+    /// environment template or passes through a shell. Such a match is at most a `warning`.
+    unresolved: bool,
 }
 
 /// Substitutes the plugin-root template the agent would substitute at launch.
@@ -178,6 +178,20 @@ fn is_template(t: &str) -> bool {
                 .any(|v| !v.is_empty() && !v.contains(char::is_whitespace)))
 }
 
+/// Shells that evaluate their command line (variable expansion, delayed `!VAR!` expansion,
+/// quoting) before anything else runs.
+const SHELLS: [&str; 5] = ["cmd", "powershell", "pwsh", "bash", "sh"];
+
+/// The program is a shell, or a batch file (which `cmd.exe` runs, expanding its command line).
+/// What such a launch finally executes cannot be established from command lines alone, and
+/// no shell is interpreted here.
+fn shell_mediated(program: &str) -> bool {
+    let l = program.to_ascii_lowercase();
+    SHELLS.contains(&canonical_program(program).as_str())
+        || l.ends_with(".bat")
+        || l.ends_with(".cmd")
+}
+
 /// Heuristic tokens (case-folded) with `--flag=value` split into `--flag`, `value`.
 fn split_pairs(args: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out = vec![];
@@ -203,7 +217,10 @@ fn matcher(s: &Server) -> Option<Matcher> {
     let id = identity(&sig)?;
     let program_identity = !crate::drift::is_generic(&sig.base);
     let args = launch_tokens(&l.args, true);
-    let templated = is_template(&l.program) || l.args.iter().any(|a| is_template(a));
+    let unresolved = s.command.as_deref().is_some_and(shell_mediated)
+        || shell_mediated(&l.program)
+        || is_template(&l.program)
+        || l.args.iter().any(|a| is_template(a));
     Some(Matcher {
         server: ServerRef {
             agent: s.agent,
@@ -214,7 +231,7 @@ fn matcher(s: &Server) -> Option<Matcher> {
         program_identity,
         program: l.program,
         args,
-        templated,
+        unresolved,
     })
 }
 
@@ -274,16 +291,20 @@ fn exact_launch(m: &Matcher, p: &RawProc) -> bool {
         && m.args.iter().zip(&have).all(|(w, t)| w == ANY || w == t)
 }
 
-/// `verified` only for the exact, fully resolved launch under the server's own agent; a
-/// `warning` when a template stands in for part of it or the server's identity merely appears
-/// in the command line.
+/// `verified` only for the exact, fully resolved, direct launch under the server's own agent;
+/// a `warning` when a template stands in for part of it, a shell sits between the agent and the
+/// program (configured, or seen as the process image or argv[0]), or the server's identity
+/// merely appears in the command line.
 fn match_level(m: &Matcher, p: &RawProc, toks: &[String], owner: Option<Agent>) -> Option<Status> {
     if exact_launch(m, p) {
-        return Some(if owner == Some(m.server.agent) && !m.templated {
-            Status::Verified
-        } else {
-            Status::Warning
-        });
+        let via_shell = shell_mediated(&p.name) || p.cmd.first().is_some_and(|a| shell_mediated(a));
+        return Some(
+            if owner == Some(m.server.agent) && !m.unresolved && !via_shell {
+                Status::Verified
+            } else {
+                Status::Warning
+            },
+        );
     }
     toks.iter()
         .enumerate()
@@ -652,7 +673,8 @@ mod tests {
         assert_eq!(r.trees.len(), 1);
         let t = &r.trees[0];
         assert_eq!(t.processes, 3);
-        assert_eq!(t.confidence, Status::Verified);
+        // Grouped and attributed, but launched through cmd.exe: at most a warning.
+        assert_eq!(t.confidence, Status::Warning);
         assert_eq!(t.owner, Some(Agent::Claude));
         assert_eq!(t.servers[0].name, "fs");
         assert!((t.rss_mb - 154.0).abs() < 0.1);

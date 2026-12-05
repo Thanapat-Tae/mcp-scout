@@ -136,10 +136,17 @@ fn servers_differing_only_in_argument_case_are_distinguished() {
 
 #[test]
 fn executable_extension_is_significant() {
-    let abs = [srv("t", json!({"command":r"C:\tools\srv.cmd"}))];
-    assert!(verified(&abs, &[r"C:\tools\srv.cmd"]));
-    assert!(verified(&abs, &[r"c:\TOOLS\SRV.CMD"]));
-    for other in [r"C:\tools\srv.exe", r"C:\tools\srv.bat", r"C:\tools\srv"] {
+    // (`.com`: a direct launch. Batch files run under cmd.exe and are at most a warning;
+    // see tests/review6.rs.)
+    let abs = [srv("t", json!({"command":r"C:\tools\srv.com"}))];
+    assert!(verified(&abs, &[r"C:\tools\srv.com"]));
+    assert!(verified(&abs, &[r"c:\TOOLS\SRV.COM"]));
+    for other in [
+        r"C:\tools\srv.exe",
+        r"C:\tools\srv.bat",
+        r"C:\tools\srv.cmd",
+        r"C:\tools\srv",
+    ] {
         let c = conf(&abs, &[other]).0;
         assert_eq!(c, Some(Status::Warning), "{other}");
     }
@@ -151,9 +158,9 @@ fn executable_extension_is_significant() {
     assert!(!verified(&bare_abs, &[r"C:\tools\srv.cmd"]));
     assert!(!verified(&bare_abs, &[r"C:\tools\srv.ps1"]));
 
-    let named = [srv("t", json!({"command":"tool.cmd","args":["serve"]}))];
-    assert!(verified(&named, &[r"C:\bin\tool.cmd", "serve"]));
-    assert!(verified(&named, &["tool.cmd", "serve"]));
+    let named = [srv("t", json!({"command":"tool.com","args":["serve"]}))];
+    assert!(verified(&named, &[r"C:\bin\tool.com", "serve"]));
+    assert!(verified(&named, &["tool.com", "serve"]));
     assert!(!verified(&named, &[r"C:\bin\tool.exe", "serve"]));
     assert!(!verified(&named, &["tool.exe", "serve"]));
     let plain = [srv("t", json!({"command":"tool","args":["serve"]}))];

@@ -336,7 +336,8 @@ fn exact_launch_under_its_agent_is_verified() {
         ],
         10,
     );
-    assert_eq!(conf(&n, wrapped).0, Some(Status::Verified));
+    // Grouped and attributed, but a cmd.exe wrapper is at most a warning (sixth review).
+    assert_eq!(conf(&n, wrapped).0, Some(Status::Warning));
 }
 
 #[test]
