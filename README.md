@@ -4,22 +4,22 @@ Passive, read-only diagnostics for the MCP servers configured in **Claude Code**
 
 `mcp-scout` reads agent configuration files and the OS process table. It **never starts an MCP server, never probes one over the network, and never writes to any agent configuration.** Output separates what it *verified* from what it only *suspects* or *cannot know*.
 
-> Status: `0.1.0`, first private release. Passed independent review and acceptance (seven independent review rounds); 145 automated tests pass (unit, integration and per-finding regression tests) on native Windows, with `cargo fmt`, strict Clippy and `--locked` builds clean. Smoke-tested against a real Claude Code + Codex installation. Not published to crates.io (`publish = false`).
+> Status: `0.2.0`, release candidate (not published). Adds a read-only MCP server interface (`mcp-scout mcp`, stdio only). 184 automated tests pass on native Windows in the release configuration (`cargo test --release --locked`), with `cargo fmt`, strict Clippy and `--locked` builds clean. Acceptance: a targeted source review of the request-lifecycle correction, an independent native stdio runtime check (62/62, both supported MCP protocol revisions), Claude Code and Codex compatibility, and ChatGPT through a Secure MCP Tunnel (conditional; see `Limitations`). A full independent security review of the MCP module and its dependencies is not yet done. Not published to crates.io (`publish = false`).
 
 ## Install
 
 Windows x64 only.
 
-**From the release archive** (`mcp-scout-v0.1.0-windows-x64.zip`): verify it against `SHA256SUMS.txt`, extract `mcp-scout.exe` to a directory on your `PATH`.
+**From the release archive** (`mcp-scout-v0.2.0-windows-x64.zip`): verify it against `SHA256SUMS.txt`, extract `mcp-scout.exe` to a directory on your `PATH`.
 
 ```powershell
-(Get-FileHash .\mcp-scout-v0.1.0-windows-x64.zip -Algorithm SHA256).Hash   # compare with SHA256SUMS.txt
-Expand-Archive .\mcp-scout-v0.1.0-windows-x64.zip -DestinationPath .
-Copy-Item .\mcp-scout-v0.1.0-windows-x64\mcp-scout.exe "$env:USERPROFILE\.cargo\bin\"   # or any directory on PATH
+(Get-FileHash .\mcp-scout-v0.2.0-windows-x64.zip -Algorithm SHA256).Hash   # compare with SHA256SUMS.txt
+Expand-Archive .\mcp-scout-v0.2.0-windows-x64.zip -DestinationPath .
+Copy-Item .\mcp-scout-v0.2.0-windows-x64\mcp-scout.exe "$env:USERPROFILE\.cargo\bin\"   # or any directory on PATH
 mcp-scout --version
 ```
 
-**From source** (Rust 1.95 or newer; the minimum is set by the `sysinfo` dependency):
+**From source** (Rust 1.95 or newer: the declared minimum is the highest `rust-version` in the locked Windows dependency graph, set by `sysinfo`; releases are built and tested with 1.100.1 only, so 1.95 itself is not verified):
 
 ```powershell
 cargo install --path . --locked
@@ -171,11 +171,11 @@ A lint test (`tests/passive.rs`) fails if any other module uses the standard fil
 
 ## Performance
 
-Measured on one Windows 11 development machine with a Claude Code and a Codex installation (about a dozen configured servers, a few dozen running MCP processes), release build, 10-40 runs after warm-up. Your numbers will vary with configuration size, plugin caches and antivirus.
+The figures below were measured on the v0.1.0 CLI and were not re-measured for v0.2.0 (the diagnostic engine is unchanged; the MCP server adds startup cost only to `mcp-scout mcp`). Measured on one Windows 11 development machine with a Claude Code and a Codex installation (about a dozen configured servers, a few dozen running MCP processes), release build, 10-40 runs after warm-up. Your numbers will vary with configuration size, plugin caches and antivirus.
 
 | | |
 | --- | --- |
-| Executable size | 3.0 MiB (3,181,056 bytes) |
+| Executable size | 3.0 MiB (3,181,056 bytes) at v0.1.0; the v0.2.0 build is 5.8 MiB (6,116,864 bytes) because it adds the MCP SDK |
 | Startup (`--version`) | median 39 ms, p95 41 ms |
 | `scan` | median 0.40 s, p95 0.46 s |
 | `diagnose` | median 1.2 s |
@@ -205,7 +205,8 @@ cargo test --locked
 - **Claude.ai cloud connectors and anything not in the files above are invisible.** The effective set is reconstructed from files, not read from a running agent.
 - **Process matching** cannot see `docker run` images, wrapper scripts that rewrite arguments, or elevated/other-user command lines (reported as `unknown`). Servers that npm or another launcher re-executes under a different command line (`node ...\npx-cli.js ...`) match only as `warning`. Only effective definitions are matched, so a server started from another project shows as unconfigured. Process start times have one-second resolution: a reused pid started in the same second as its predecessor's child is not detected. Memory is working set; CPU is one ~200 ms sample.
 - **Identity heuristics** cover `npx`/`uvx`/`bunx`/`pnpm dlx`/`node`/`python` style launches and non-generic executables; other launchers compare by full arguments. A bare executable name versus a full path with the same file name is only a *warning*-level equivalence.
-- **Not implemented, by design for now:** process sharing, automatic repair, active probing.
+- **MCP server limits.** `mcp-scout mcp` is stdio only and has no authentication of its own: it relies on the operating-system process boundary, or, when exposed through a Secure MCP Tunnel, on the tunnel's association and permissions. One call runs at a time and at most eight are admitted. `resources` reads the host's live process table whatever `--home` and `--cwd` are, so a remote client receives host-wide process counts, runtime names and memory use. ChatGPT access was accepted on configuration-level evidence for a single-owner personal organization only; rejection of an unauthorized caller was not tested and a team workspace needs a separate review. Windows x64, built unsigned.
+- **Not implemented, by design for now:** process sharing, automatic repair, active probing, an HTTP listener.
 
 ## Unsupported or uncertain semantics
 
