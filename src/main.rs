@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mcp_scout::checks::Env;
 use mcp_scout::model::Agent;
 use mcp_scout::paths::Context;
+use mcp_scout::public::{NoMatch, Selector};
 use mcp_scout::report;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,7 +42,19 @@ enum Cmd {
     },
     /// Explain one server (by the id shown by `scan`, or its exact configured name).
     Diagnose {
-        server: String,
+        /// An id or exact configured name; refused if it is one server's id and another's name.
+        #[arg(
+            value_name = "ID|NAME",
+            required_unless_present_any = ["id", "name"],
+            conflicts_with_all = ["id", "name"]
+        )]
+        server: Option<String>,
+        /// Select by the id shown by `scan` (`server-N`).
+        #[arg(long, value_name = "ID", conflicts_with = "name")]
+        id: Option<String>,
+        /// Select by the exact, case-sensitive configured name.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         #[arg(long)]
         agent: Option<AgentArg>,
     },
@@ -100,20 +113,37 @@ fn run() -> Result<ExitCode, Fail> {
                 print!("{}", report::render_scan(&r))
             }
         }
-        Cmd::Diagnose { server, agent } => {
+        Cmd::Diagnose {
+            server,
+            id,
+            name,
+            agent,
+        } => {
+            let selector = match (&server, &id, &name) {
+                (None, Some(i), None) => Selector::Id(i),
+                (None, None, Some(n)) => Selector::Name(n),
+                (Some(s), None, None) => Selector::Either(s),
+                _ => return Err(USAGE_ERROR),
+            };
             let s = report::scan(&ctx, &env, &agents(agent));
             let res = report::resources(&s).map_err(|_| PROC_ERROR)?;
-            match report::diagnose(&s, &server, &res) {
-                Some(d) => {
+            match report::diagnose(&s, selector, &res) {
+                Ok(d) => {
                     if cli.json {
                         print_json(&d)?
                     } else {
                         print!("{}", report::render_diagnosis(&d))
                     }
                 }
-                None => {
+                Err(NoMatch::Unknown) => {
                     eprintln!(
                         "error: no server with that id or name; run `mcp-scout scan` to list ids"
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+                Err(NoMatch::Ambiguous) => {
+                    eprintln!(
+                        "error: that selector is one server's id and another server's name; use --id or --name"
                     );
                     return Ok(ExitCode::from(2));
                 }

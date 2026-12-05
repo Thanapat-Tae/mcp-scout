@@ -3,13 +3,17 @@
 //! Guarantee (Windows): a path is opened only if
 //!   1. it is a fully qualified drive path (`C:\…` or `\\?\C:\…`) with no stream, device or
 //!      ambiguous component (`:`, trailing dot/space, wildcard);
-//!   2. the drive root is opened once and that **handle** is validated: its device is a local,
-//!      non-removable disk (`NtQueryVolumeInformationFile`, `FileFsDeviceInformation`) and the
-//!      object it refers to is exactly the root of a local volume (`GetFinalPathNameByHandleW`
-//!      → `\Device\HarddiskVolumeN\`). Mapped, `subst`, removable and network drives fail
-//!      closed. Because the handle is validated, re-pointing the drive letter afterwards cannot
-//!      change what is read;
-//!   3. every operation, including those on the root itself, opens relative to that validated
+//!   2. the drive letter's target is read from the object manager (`QueryDosDeviceW`: a
+//!      symbolic-link lookup, no file-system or network I/O) and must be a local disk volume
+//!      (`\Device\HarddiskVolumeN`). Mapped, `subst` and network drives, and letters that are
+//!      not assigned, fail closed **before anything is opened**, so no redirector is contacted;
+//!   3. the root is opened through that volume device (`\Device\HarddiskVolumeN\`), never
+//!      through the re-pointable drive-letter alias, and that **handle** is validated: its
+//!      device is a local, non-removable disk (`NtQueryVolumeInformationFile`,
+//!      `FileFsDeviceInformation`) and the object it refers to is exactly the root of the same
+//!      volume (`GetFinalPathNameByHandleW`). Re-pointing the drive letter at any time cannot
+//!      change what is opened or read;
+//!   4. every operation, including those on the root itself, opens relative to that validated
 //!      handle in one `NtCreateFile` call with `OBJ_DONT_REPARSE`. The kernel then refuses to
 //!      traverse any reparse point (junction, symlink, mount point, cloud placeholder, app-exec
 //!      link) anywhere in the path, including the final component. The check *is* the open, so
@@ -88,9 +92,16 @@ pub fn is_local_volume_target(target: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// The NT name to open for a drive's root, given the drive letter's DOS device target: the
+/// volume device itself, never the drive-letter alias. `None` unless the target is a plain
+/// local disk volume, in which case nothing may be opened.
+pub fn volume_root(target: &str) -> Option<String> {
+    is_local_volume_target(target).then(|| format!(r"{target}\"))
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{Kind, Plan, Skipped, is_local_volume_target};
+    use super::{Kind, Plan, Skipped, is_local_volume_target, volume_root};
     use std::fs::File;
     use std::io::Read;
     use std::os::windows::fs::MetadataExt;
@@ -108,7 +119,7 @@ mod imp {
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
         FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
-        GetFinalPathNameByHandleW, SYNCHRONIZE, VOLUME_NAME_NT,
+        GetFinalPathNameByHandleW, QueryDosDeviceW, SYNCHRONIZE, VOLUME_NAME_NT,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -124,8 +135,24 @@ mod imp {
         characteristics: u32,
     }
 
-    /// The handle refers to the root directory of a local, fixed disk volume.
-    pub(super) fn validate_root(root: &File) -> Result<(), Skipped> {
+    /// What a drive letter names now, read from the object manager's DOS-device namespace.
+    /// This resolves a symbolic link only: no file system or redirector is involved.
+    pub(super) fn dos_target(drive: char) -> Option<String> {
+        let name: Vec<u16> = format!("{drive}:\0").encode_utf16().collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `name` is NUL-terminated; the buffer length is passed in u16 units.
+        let n =
+            unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n > buf.len() {
+            return None;
+        }
+        // A multi-string: the current target is the first entry.
+        let first = buf[..n].split(|&c| c == 0).next()?;
+        String::from_utf16(first).ok()
+    }
+
+    /// The handle refers to the root directory of `volume`, a local, fixed disk volume.
+    pub(super) fn validate_root(root: &File, volume: &str) -> Result<(), Skipped> {
         let h = root.as_raw_handle() as HANDLE;
         let mut info = FsDeviceInfo::default();
         // SAFETY: zero-initialised plain-old-data out parameter.
@@ -155,7 +182,7 @@ mod imp {
             return Err(Skipped);
         }
         match String::from_utf16_lossy(&buf[..n]).strip_suffix('\\') {
-            Some(volume) if is_local_volume_target(volume) => Ok(()),
+            Some(v) if is_local_volume_target(v) && v.eq_ignore_ascii_case(volume) => Ok(()),
             _ => Err(Skipped),
         }
     }
@@ -219,18 +246,16 @@ mod imp {
     }
 
     fn open(plan: &Plan, access: u32, options: u32) -> Result<Open, Skipped> {
+        // Locality is established before any open; the open then names the volume device,
+        // so no later change of the drive letter can redirect it.
+        let volume = dos_target(plan.drive).ok_or(Skipped)?;
+        let root_name = volume_root(&volume).ok_or(Skipped)?;
         let root_access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_LIST_DIRECTORY;
-        let root = match nt_open(
-            None,
-            &format!(r"\??\{}:\", plan.drive),
-            false,
-            root_access,
-            FILE_DIRECTORY_FILE,
-        )? {
+        let root = match nt_open(None, &root_name, true, root_access, FILE_DIRECTORY_FILE)? {
             Open::Ok(f) => f,
             Open::Missing => return Err(Skipped),
         };
-        validate_root(&root)?;
+        validate_root(&root, &volume)?;
         if plan.components.is_empty() && options & FILE_NON_DIRECTORY_FILE != 0 {
             return Ok(Open::Missing);
         }
@@ -440,6 +465,46 @@ mod tests {
         }
     }
 
+    /// Mapped, `subst`, WebDAV and pipe targets yield no name to open, so the root open (the
+    /// first I/O) never happens for them; a local volume is opened by its device name.
+    #[test]
+    fn only_local_volumes_get_a_root_to_open() {
+        assert_eq!(
+            volume_root(r"\Device\HarddiskVolume3").as_deref(),
+            Some(r"\Device\HarddiskVolume3\")
+        );
+        for t in [
+            r"\Device\LanmanRedirector\;Z:0000000000012345\server\share",
+            r"\Device\Mup\;LanmanRedirector\;Z:0000000000012345\server\share",
+            r"\Device\Mup\;WebDavRedirector\;Y:0000000000012345\server\DavWWWRoot",
+            r"\Device\WebDavRedirector\;Y:0000000000012345\server",
+            r"\Device\NamedPipe\x",
+            r"\??\C:\subst\target",
+            r"\??\UNC\server\share",
+            r"\Device\HarddiskVolume3\sub",
+            "",
+        ] {
+            assert_eq!(volume_root(t), None, "{t}");
+        }
+    }
+
+    /// The real resolution on this machine: the drive holding the temp directory resolves to
+    /// a local volume, and an unassigned letter is refused before any open.
+    #[cfg(windows)]
+    #[test]
+    fn drive_letters_resolve_through_the_object_manager() {
+        let d = tempfile::TempDir::new().unwrap();
+        let drive = d.path().display().to_string().chars().next().unwrap();
+        let target = imp::dos_target(drive.to_ascii_uppercase()).expect("temp drive target");
+        assert!(is_local_volume_target(&target), "{target}");
+        let free = ('D'..='Z').rev().find(|c| imp::dos_target(*c).is_none());
+        if let Some(c) = free {
+            let root = format!(r"{c}:\");
+            assert_eq!(kind(Path::new(&root)), Err(Skipped));
+            assert_eq!(kind(Path::new(&format!(r"{root}x"))), Err(Skipped));
+        }
+    }
+
     #[test]
     fn guarded_operations_refuse_remote_paths() {
         assert_eq!(kind(Path::new(r"\\127.0.0.1\share\x")), Err(Skipped));
@@ -488,10 +553,19 @@ mod tests {
             Ok(imp::Open::Ok(f)) => f,
             _ => panic!("open {p}"),
         };
-        let drive = d.path().display().to_string()[..1].to_string();
-        assert_eq!(imp::validate_root(&open(&format!(r"{drive}:\"))), Ok(()));
+        let drive = d.path().display().to_string()[..1].to_uppercase();
+        let volume = imp::dos_target(drive.chars().next().unwrap()).unwrap();
+        assert_eq!(
+            imp::validate_root(&open(&format!(r"{drive}:\")), &volume),
+            Ok(())
+        );
         let sub = d.path().display().to_string();
-        assert_eq!(imp::validate_root(&open(&sub)), Err(Skipped));
+        assert_eq!(imp::validate_root(&open(&sub), &volume), Err(Skipped));
+        // The right kind of handle for a different volume is refused too.
+        assert_eq!(
+            imp::validate_root(&open(&format!(r"{drive}:\")), r"\Device\HarddiskVolume999"),
+            Err(Skipped)
+        );
         // Root-only operations go through the validated handle.
         assert_eq!(kind(Path::new(&format!(r"{drive}:\"))), Ok(Kind::Dir));
         assert!(

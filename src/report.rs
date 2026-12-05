@@ -10,8 +10,8 @@ use crate::model::*;
 use crate::paths::Context;
 use crate::procs::ResourceReport;
 use crate::public::{
-    self, Labels, PublicExcluded, PublicFinding, PublicResources, PublicServer, PublicSource,
-    PublicTree,
+    self, Labels, NoMatch, PublicExcluded, PublicFinding, PublicResources, PublicServer,
+    PublicSource, PublicTree, Selector,
 };
 use crate::{agents, procs};
 use serde::Serialize;
@@ -194,16 +194,20 @@ pub struct Diagnosis {
     pub processes: Vec<PublicTree>,
 }
 
-/// Looks a server up by its id or exact configured name; `None` = no such server.
-pub fn diagnose(scan: &Scan, selector: &str, res: &ResourceReport) -> Option<Diagnosis> {
+/// Looks a server up by its id or exact configured name.
+pub fn diagnose(
+    scan: &Scan,
+    selector: Selector,
+    res: &ResourceReport,
+) -> Result<Diagnosis, NoMatch> {
     let raw = scan.labels.lookup(selector)?;
     let mine = |n: &str| n == raw;
     let defs: Vec<&Server> = scan.servers().filter(|s| mine(&s.name)).collect();
     if defs.is_empty() {
-        return None;
+        return Err(NoMatch::Unknown);
     }
     let l = &scan.labels;
-    Some(Diagnosis {
+    Ok(Diagnosis {
         name: l.server(&defs[0].name),
         effective: defs
             .iter()

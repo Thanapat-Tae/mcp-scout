@@ -92,16 +92,43 @@ impl Labels {
             .cloned()
             .unwrap_or_else(|| "plugin-?".into())
     }
-    /// The raw name a selector denotes: an id (case-insensitive) or an exact configured name.
-    pub fn lookup(&self, selector: &str) -> Option<&str> {
-        let by_id = self
-            .servers
-            .iter()
-            .find(|(_, l)| l.eq_ignore_ascii_case(selector));
-        by_id
-            .or_else(|| self.servers.iter().find(|(r, _)| r.as_str() == selector))
-            .map(|(r, _)| r.as_str())
+    /// The raw name a selector denotes. Ids compare case-insensitively, names exactly. A bare
+    /// selector that is one server's id and another server's name is refused as ambiguous.
+    pub fn lookup(&self, selector: Selector) -> Result<&str, NoMatch> {
+        let by_id = |s: &str| {
+            self.servers
+                .iter()
+                .find(|(_, l)| l.eq_ignore_ascii_case(s))
+                .map(|(r, _)| r.as_str())
+        };
+        let by_name = |s: &str| self.servers.get_key_value(s).map(|(r, _)| r.as_str());
+        match selector {
+            Selector::Id(s) => by_id(s).ok_or(NoMatch::Unknown),
+            Selector::Name(s) => by_name(s).ok_or(NoMatch::Unknown),
+            Selector::Either(s) => match (by_id(s), by_name(s)) {
+                (Some(a), Some(b)) if a != b => Err(NoMatch::Ambiguous),
+                (a, b) => a.or(b).ok_or(NoMatch::Unknown),
+            },
+        }
     }
+}
+
+/// How `diagnose` names a server.
+#[derive(Debug, Clone, Copy)]
+pub enum Selector<'a> {
+    /// An opaque id (`server-N`).
+    Id(&'a str),
+    /// An exact configured name.
+    Name(&'a str),
+    /// Either, accepted only when it denotes one server.
+    Either(&'a str),
+}
+
+/// Why a selector denotes no server. Carries nothing from the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoMatch {
+    Unknown,
+    Ambiguous,
 }
 
 /// Runtimes and launchers whose name may be shown (closed vocabulary).
@@ -374,10 +401,20 @@ mod tests {
             ["server-1", "server-2", "server-3", "server-4", "server-5"]
         );
         assert_eq!(l.server("unregistered"), "server-?");
-        // Ids win over a configured name that looks like an id; names match exactly.
-        assert_eq!(l.lookup("SERVER-1"), Some("Foo"));
-        assert_eq!(l.lookup("foo"), Some("foo"));
-        assert_eq!(l.lookup("FOO"), None);
+        // `server-1` is Foo's id and another server's name: only explicit forms resolve it.
+        assert_eq!(
+            l.lookup(Selector::Either("server-1")),
+            Err(NoMatch::Ambiguous)
+        );
+        assert_eq!(l.lookup(Selector::Id("SERVER-1")), Ok("Foo"));
+        assert_eq!(l.lookup(Selector::Name("server-1")), Ok("server-1"));
+        // Names are case-sensitive, so these denote one server each.
+        assert_eq!(l.lookup(Selector::Either("SERVER-1")), Ok("Foo"));
+        assert_eq!(l.lookup(Selector::Either("server-5")), Ok("server-1"));
+        assert_eq!(l.lookup(Selector::Either("foo")), Ok("foo"));
+        assert_eq!(l.lookup(Selector::Either("FOO")), Err(NoMatch::Unknown));
+        assert_eq!(l.lookup(Selector::Name("FOO")), Err(NoMatch::Unknown));
+        assert_eq!(l.lookup(Selector::Id("foo")), Err(NoMatch::Unknown));
         assert_eq!(l.plugin("p@m"), "plugin-1");
         assert_eq!(l.plugin("zz secret"), "plugin-2");
         assert_eq!(l.plugin("unregistered"), "plugin-?");

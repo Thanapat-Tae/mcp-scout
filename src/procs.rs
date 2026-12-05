@@ -112,8 +112,8 @@ struct Matcher {
     identity: String,
     /// The program itself is the identity (compare against argv[0]).
     program_identity: bool,
-    /// Configured program (after `cmd /c` unwrapping) and its normalised arguments,
-    /// `--flag=value` split in two.
+    /// Configured program (after `cmd /c` unwrapping) and its exact-launch arguments
+    /// (`launch_tokens`). Only these decide `verified`; `identity` is a heuristic.
     program: String,
     args: Vec<String>,
 }
@@ -141,7 +141,30 @@ fn norm_tok(s: &str) -> String {
     }
 }
 
-/// Normalised tokens with `--flag=value` split into `--flag`, `value`.
+/// Exact-launch tokens: `--flag=value` split into `--flag`, `value`; absolute paths compared
+/// as paths (Windows paths are case-insensitive); every other flag name and value verbatim.
+/// With `templates`, a part containing `${` (filled in at launch) matches any value.
+fn launch_tokens(args: &[String], templates: bool) -> Vec<String> {
+    let mut out = vec![];
+    for a in args {
+        let parts = match a.split_once('=') {
+            Some((f, v)) if f.starts_with('-') => vec![f, v],
+            _ => vec![a.as_str()],
+        };
+        for t in parts {
+            out.push(if templates && t.contains("${") {
+                ANY.to_string()
+            } else if looks_absolute(t) {
+                norm(t)
+            } else {
+                t.to_string()
+            });
+        }
+    }
+    out
+}
+
+/// Heuristic tokens (case-folded) with `--flag=value` split into `--flag`, `value`.
 fn split_pairs(args: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out = vec![];
     for a in args {
@@ -165,13 +188,7 @@ fn matcher(s: &Server) -> Option<Matcher> {
     let sig = signature(s);
     let id = identity(&sig)?;
     let program_identity = !crate::drift::is_generic(&sig.base);
-    let args = split_pairs(l.args.iter().map(|a| {
-        if a.contains("${") {
-            ANY.to_string()
-        } else {
-            norm_tok(a)
-        }
-    }));
+    let args = launch_tokens(&l.args, true);
     Some(Matcher {
         server: ServerRef {
             agent: s.agent,
@@ -208,12 +225,26 @@ fn proc_tokens(p: &RawProc) -> Vec<String> {
     split_pairs(p.cmd.iter().map(|a| norm_tok(a)))
 }
 
+/// Extensions Windows tries when a program is named without one.
+const EXEC_EXTS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
+
+/// The running program is the configured one. An absolute path names one file; a relative
+/// path must appear as configured; a bare name may run from any directory. The extension is
+/// part of the name: only a name configured without one matches the file Windows would
+/// resolve it to. Names compare case-insensitively, as Windows file names do.
 fn same_program(configured: &str, running: &str) -> bool {
-    if looks_absolute(configured) {
-        strip_ext(&norm(configured)) == strip_ext(&norm(running))
+    let (want, have) = if looks_absolute(configured) {
+        (norm(configured), norm(running))
+    } else if configured.contains(['\\', '/']) {
+        let rel = |s: &str| s.replace('/', "\\").to_lowercase();
+        (rel(configured), rel(running))
     } else {
-        canonical_program(configured) == canonical_program(running)
-    }
+        let base = running.rsplit(['\\', '/']).next().unwrap_or(running);
+        (configured.to_lowercase(), base.to_lowercase())
+    };
+    have == want
+        || (!EXEC_EXTS.iter().any(|e| want.ends_with(e))
+            && EXEC_EXTS.iter().any(|e| have == format!("{want}{e}")))
 }
 
 /// The process runs exactly the configured launch.
@@ -224,7 +255,7 @@ fn exact_launch(m: &Matcher, p: &RawProc) -> bool {
     let Some(l) = launch_parts(prog.clone(), args.to_vec()) else {
         return false;
     };
-    let have = split_pairs(l.args.iter().map(|a| norm_tok(a)));
+    let have = launch_tokens(&l.args, false);
     same_program(&m.program, &l.program)
         && have.len() == m.args.len()
         && m.args.iter().zip(&have).all(|(w, t)| w == ANY || w == t)
