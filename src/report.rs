@@ -39,13 +39,18 @@ pub struct Report {
 }
 
 pub fn scan(ctx: &Context, env: &Env, which: &[Agent]) -> Report {
-    let scans: Vec<AgentScan> = which
+    let mut scans: Vec<AgentScan> = which
         .iter()
         .map(|a| match a {
             Agent::Claude => agents::claude::discover(ctx),
             Agent::Codex => agents::codex::discover(ctx),
         })
         .collect();
+    // One resolved effective set: drift analysis and summaries use only what is loaded
+    // for this directory (active and in scope).
+    for srv in scans.iter_mut().flat_map(|s| s.servers.iter_mut()) {
+        srv.effective = srv.applies_here && srv.state == State::Active;
+    }
     let mut findings: Vec<Finding> = vec![];
     for s in &scans {
         findings.extend(s.findings.iter().cloned());

@@ -1,14 +1,17 @@
 //! Duplicate / conflict analysis, within one agent (scope shadowing) and across agents.
 //!
+//! Only *effective* servers (active and in scope for the scanned directory) take part.
+//! Comparison uses the raw launch data held internally; every message is built from the
+//! allowlisted public rendering, so values that are not shown can still be reported as
+//! "different" without being revealed.
+//!
 //! The same server configured in both agents is normal, so it is reported as Info.
 //! Only a materially different launch under the same name is a conflict.
 
 use crate::checks::{canonical_program, launch};
 use crate::model::*;
 use crate::paths::{looks_absolute, norm};
-use regex::Regex;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
 
 const GENERIC: &[&str] = &[
     "node",
@@ -33,22 +36,50 @@ const GENERIC: &[&str] = &[
     "java",
 ];
 const SUBCOMMANDS: &[&str] = &["dlx", "run", "tool", "exec", "x", "start"];
+/// Flags whose value names the host agent; a different agent name there is by design.
+const AGENT_FLAGS: &[&str] = &["--context", "--agent", "--client", "--target"];
+const AGENT_NAMES: &[&str] = &[
+    "claude",
+    "claude-code",
+    "claude_code",
+    "codex",
+    "codex-cli",
+    "openai-codex",
+];
 
-/// Comparable form of how a server is launched.
+/// Comparable form of how a server is launched (raw values; never printed).
 #[derive(Debug, PartialEq, Clone)]
 pub struct Sig {
     pub transport: Transport,
+    /// Normalised full path (extension stripped) for path-like programs, otherwise the
+    /// canonical bare name. Different directories never compare equal.
     pub program: String,
+    /// Canonical program name regardless of directory.
+    pub base: String,
     pub args: Vec<String>,
     pub url: Option<String>,
 }
 
 fn norm_arg(a: &str) -> String {
-    if looks_absolute(a) || a.starts_with("~") {
+    if looks_absolute(a) || a.starts_with('~') {
         return norm(a);
     }
     // `pkg@latest` is the same request as `pkg`.
     a.strip_suffix("@latest").unwrap_or(a).to_string()
+}
+
+fn program_key(p: &str) -> String {
+    if p.contains(['\\', '/']) {
+        let n = norm(p);
+        for ext in [".exe", ".cmd", ".bat", ".ps1", ".com"] {
+            if let Some(s) = n.strip_suffix(ext) {
+                return s.to_string();
+            }
+        }
+        n
+    } else {
+        canonical_program(p)
+    }
 }
 
 pub fn signature(s: &Server) -> Sig {
@@ -56,14 +87,18 @@ pub fn signature(s: &Server) -> Sig {
         Transport::Http => Sig {
             transport: Transport::Http,
             program: String::new(),
+            base: String::new(),
             args: vec![],
-            url: s.url.clone(),
+            url: s.raw.url.as_ref().map(|u| u.trim().to_string()),
         },
         Transport::Stdio => {
-            let l = launch(s);
-            let (program, args) = match l {
-                Some(l) => (canonical_program(&l.program), l.args),
-                None => (String::new(), vec![]),
+            let (program, base, args) = match launch(s) {
+                Some(l) => (
+                    program_key(&l.program),
+                    canonical_program(&l.program),
+                    l.args,
+                ),
+                None => (String::new(), String::new(), vec![]),
             };
             let args = args
                 .iter()
@@ -73,6 +108,7 @@ pub fn signature(s: &Server) -> Sig {
             Sig {
                 transport: Transport::Stdio,
                 program,
+                base,
                 args,
                 url: None,
             }
@@ -81,6 +117,7 @@ pub fn signature(s: &Server) -> Sig {
 }
 
 /// The thing being run, independent of version and flags: `(package|script|program)`.
+/// Internal comparison key; never printed.
 pub fn identity(s: &Sig) -> Option<String> {
     if s.transport == Transport::Http {
         return s
@@ -91,7 +128,7 @@ pub fn identity(s: &Sig) -> Option<String> {
     if s.program.is_empty() {
         return None;
     }
-    if !GENERIC.contains(&s.program.as_str()) {
+    if !GENERIC.contains(&s.base.as_str()) {
         return Some(s.program.clone());
     }
     let first = s
@@ -118,47 +155,83 @@ fn precedence(k: ScopeKind) -> u8 {
     }
 }
 
-fn describe(s: &Sig) -> String {
+/// Public, allowlisted one-line description.
+fn describe(s: &Server) -> String {
     match s.transport {
-        Transport::Http => format!("http {}", s.url.clone().unwrap_or_default()),
-        Transport::Stdio => format!("{} {}", s.program, s.args.join(" "))
-            .trim()
-            .to_string(),
+        Transport::Http => format!("http {}", s.url.as_deref().unwrap_or("")),
+        Transport::Stdio => format!(
+            "{} {}",
+            s.command.as_deref().unwrap_or(""),
+            s.args.join(" ")
+        )
+        .trim()
+        .to_string(),
     }
 }
 
-/// Replaces agent names so `--context=claude-code` vs `--context=codex` compare equal:
-/// a per-agent flag value is an intentional variation, not drift.
+/// Replaces the agent name in `--context`-style flags so `--context=claude-code` vs
+/// `--context=codex` compare equal. Nothing else is normalised: a data directory that
+/// merely contains an agent name is a real difference.
 fn agent_neutral(s: &Sig) -> Sig {
-    static AGENT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)claude[-_ ]?code|claude|codex|openai").unwrap());
-    Sig {
-        args: s
-            .args
-            .iter()
-            .map(|a| AGENT.replace_all(a, "<agent>").into_owned())
-            .collect(),
-        ..s.clone()
+    let is_agent = |v: &str| AGENT_NAMES.contains(&v.to_lowercase().as_str());
+    let mut args = Vec::with_capacity(s.args.len());
+    let mut i = 0;
+    while i < s.args.len() {
+        let a = &s.args[i];
+        if let Some((flag, val)) = a.split_once('=')
+            && AGENT_FLAGS.contains(&flag)
+            && is_agent(val)
+        {
+            args.push(format!("{flag}=<agent>"));
+        } else if AGENT_FLAGS.contains(&a.as_str())
+            && s.args.get(i + 1).is_some_and(|v| is_agent(v))
+        {
+            args.push(a.clone());
+            args.push("<agent>".to_string());
+            i += 1;
+        } else {
+            args.push(a.clone());
+        }
+        i += 1;
     }
+    Sig { args, ..s.clone() }
+}
+
+/// Same arguments, same program name, but one side names a directory and the other relies on PATH.
+fn bare_vs_path(x: &Sig, y: &Sig) -> bool {
+    x.transport == Transport::Stdio
+        && x.args == y.args
+        && !x.base.is_empty()
+        && x.base == y.base
+        && (x.program.contains('\\') != y.program.contains('\\'))
+}
+
+fn raw_launch(s: &Server) -> (Option<String>, Vec<String>, Vec<String>) {
+    (
+        s.raw.command.clone(),
+        s.raw.args.clone(),
+        s.header_keys.clone(),
+    )
 }
 
 pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
     let mut out = vec![];
-    let live = |s: &&Server| s.state != State::Excluded;
+    let live = |s: &&Server| s.effective;
 
     // Same name defined in several scopes of one agent.
     for scan in scans {
         let mut by_name: BTreeMap<&str, Vec<&Server>> = BTreeMap::new();
         for s in scan.servers.iter().filter(live) {
-            by_name.entry(&s.name).or_default().push(s);
+            by_name.entry(&s.raw.name).or_default().push(s);
         }
-        for (name, mut group) in by_name {
+        for (_, mut group) in by_name {
             // Plugin servers live in their own namespace and do not shadow.
             group.retain(|s| s.scope.kind != ScopeKind::Plugin);
             if group.len() < 2 {
                 continue;
             }
             group.sort_by_key(|s| precedence(s.scope.kind));
+            let name = group[0].name.clone();
             let sigs: Vec<Sig> = group.iter().map(|s| signature(s)).collect();
             let scopes = group
                 .iter()
@@ -183,7 +256,7 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
                 )
             };
             let mut f = f.for_agent(scan.agent);
-            f.server = Some(name.to_string());
+            f.server = Some(name);
             out.push(f);
         }
     }
@@ -203,7 +276,7 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
             .filter(live)
             .filter(|s| s.scope.kind != ScopeKind::Plugin)
         {
-            let k = s.name.to_lowercase();
+            let k = s.raw.name.to_lowercase();
             if m.get(&k)
                 .is_none_or(|cur| precedence(s.scope.kind) < precedence(cur.scope.kind))
             {
@@ -217,6 +290,8 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
         let Some(sb) = mb.get(key) else { continue };
         let (x, y) = (signature(sa), signature(sb));
         let name = &sa.name;
+        let shown = |s: &Server, t: &Server| (describe(s), describe(t));
+        let (da, db) = shown(sa, sb);
         let mut f = if x == y {
             if sa.env_keys != sb.env_keys {
                 Finding::problem(
@@ -251,45 +326,46 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
                     format!("`{name}`: identical in both agents (expected)"),
                 )
             }
+        } else if bare_vs_path(&x, &y) {
+            Finding::info(
+                Status::Warning,
+                "equivalent-duplicate",
+                format!(
+                    "`{name}`: one agent names the executable by directory, the other relies on PATH; they are the same only if PATH resolves to that file (Claude: {da} | Codex: {db})"
+                ),
+            )
         } else if agent_neutral(&x) == agent_neutral(&y) {
             Finding::info(
                 Status::Verified,
                 "agent-specific-variant",
                 format!(
-                    "`{name}`: identical except for the agent name in its arguments (Claude: {} | Codex: {}); expected",
-                    describe(&x),
-                    describe(&y)
+                    "`{name}`: identical except for the agent name in a --context-style flag (Claude: {da} | Codex: {db}); expected"
                 ),
             )
         } else if x.transport != y.transport {
             Finding::problem(
                 Status::Verified,
                 "transport-conflict",
-                format!(
-                    "`{name}`: {} in Claude but {} in Codex",
-                    describe(&x),
-                    describe(&y)
-                ),
+                format!("`{name}`: {da} in Claude but {db} in Codex"),
             )
         } else if identity(&x).is_some() && identity(&x) == identity(&y) {
+            let hidden = if da == db {
+                " (the difference is in values that are not shown)"
+            } else {
+                ""
+            };
             Finding::problem(
                 Status::Verified,
                 "arg-drift",
                 format!(
-                    "`{name}`: same server, different arguments or version. Claude: {} | Codex: {}",
-                    describe(&x),
-                    describe(&y)
+                    "`{name}`: same server, different arguments or version{hidden}. Claude: {da} | Codex: {db}"
                 ),
             )
         } else {
             Finding::problem(
                 Status::Verified,
                 "name-conflict",
-                format!(
-                    "`{name}` names different servers. Claude: {} | Codex: {}",
-                    describe(&x),
-                    describe(&y)
-                ),
+                format!("`{name}` names different servers. Claude: {da} | Codex: {db}"),
             )
         };
         f.server = Some(name.clone());
@@ -307,7 +383,11 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
         if let Some(nb) = ib.get(id)
             && na.to_lowercase() != nb.to_lowercase()
         {
-            out.push(Finding::info(Status::Verified, "alias", format!("Claude `{na}` and Codex `{nb}` run the same server ({id}) under different names")));
+            out.push(Finding::info(
+                Status::Verified,
+                "alias",
+                format!("Claude `{na}` and Codex `{nb}` run the same server under different names"),
+            ));
         }
     }
 
@@ -317,18 +397,19 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
         ("Codex", &mb, &ma, Agent::Codex, a),
     ] {
         // Plugin-provided servers on the other side still count as "configured there".
-        let other_plugins: Vec<String> = other_scan
+        let other_names: Vec<String> = other_scan
             .servers
             .iter()
-            .filter(|s| s.state != State::Excluded)
-            .map(|s| s.name.to_lowercase())
+            .filter(live)
+            .map(|s| s.raw.name.to_lowercase())
             .collect();
+        let other_ids = ident(other);
         let names: Vec<&str> = only
             .iter()
             .filter(|(k, s)| {
                 !other.contains_key(*k)
-                    && !other_plugins.contains(k)
-                    && !ident(other).contains_key(&identity(&signature(s)).unwrap_or_default())
+                    && !other_names.contains(k)
+                    && !other_ids.contains_key(&identity(&signature(s)).unwrap_or_default())
             })
             .map(|(_, s)| s.name.as_str())
             .collect();
@@ -346,10 +427,6 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
     out
 }
 
-fn raw_launch(s: &Server) -> (Option<String>, Vec<String>, Vec<String>) {
-    (s.command.clone(), s.args.clone(), s.header_keys.clone())
-}
-
 pub fn scope_label(s: &Server) -> String {
     match (&s.scope.kind, &s.scope.path) {
         (k, Some(p)) => format!("{}:{p}", format!("{k:?}").to_lowercase()),
@@ -364,7 +441,9 @@ mod tests {
     use serde_json::{Value, json};
 
     fn srv(agent: Agent, name: &str, kind: ScopeKind, v: Value) -> Server {
-        parse_server(agent, name, Scope { kind, path: None }, "f", &v)
+        let mut s = parse_server(agent, name, Scope { kind, path: None }, "f", &v);
+        s.effective = true;
+        s
     }
     fn scan(agent: Agent, servers: Vec<Server>) -> AgentScan {
         let mut s = AgentScan::new(agent);
@@ -374,6 +453,12 @@ mod tests {
     fn run(c: Vec<Server>, x: Vec<Server>) -> Vec<Finding> {
         analyze(&[&scan(Agent::Claude, c), &scan(Agent::Codex, x)])
     }
+    fn pair(a: Value, b: Value) -> Vec<Finding> {
+        run(
+            vec![srv(Agent::Claude, "p", ScopeKind::User, a)],
+            vec![srv(Agent::Codex, "p", ScopeKind::User, b)],
+        )
+    }
     fn codes(f: &[Finding]) -> Vec<&str> {
         f.iter().map(|x| x.code.as_str()).collect()
     }
@@ -381,10 +466,7 @@ mod tests {
     #[test]
     fn identical_duplication_is_info_not_conflict() {
         let d = json!({"command":"serena","args":["start-mcp-server"]});
-        let f = run(
-            vec![srv(Agent::Claude, "serena", ScopeKind::User, d.clone())],
-            vec![srv(Agent::Codex, "serena", ScopeKind::User, d)],
-        );
+        let f = pair(d.clone(), d);
         let hit = f
             .iter()
             .find(|x| x.code == "intentional-duplicate")
@@ -395,112 +477,101 @@ mod tests {
 
     #[test]
     fn cosmetic_differences_are_not_conflicts() {
-        let a = json!({"command":"cmd","args":["/c","npx","-y","@scope/pkg@latest"]});
-        let b = json!({"command":"npx.cmd","args":["@scope/pkg"]});
-        let f = run(
-            vec![srv(Agent::Claude, "p", ScopeKind::User, a)],
-            vec![srv(Agent::Codex, "P", ScopeKind::User, b)],
+        let f = pair(
+            json!({"command":"cmd","args":["/c","npx","-y","@scope/pkg@latest"]}),
+            json!({"command":"npx.cmd","args":["@scope/pkg"]}),
         );
         assert_eq!(codes(&f), vec!["equivalent-duplicate"]);
-        let a = json!({"command":"C:\\Tools\\X.EXE","args":["C:/A/b.js"]});
-        let b = json!({"command":"c:\\tools\\x.exe","args":["c:\\a\\B.js"]});
-        let f = run(
-            vec![srv(Agent::Claude, "p", ScopeKind::User, a)],
-            vec![srv(Agent::Codex, "p", ScopeKind::User, b)],
+        let f = pair(
+            json!({"command":"C:\\Tools\\X.EXE","args":["C:/A/b.js"]}),
+            json!({"command":"c:\\tools\\x.exe","args":["c:\\a\\B.js"]}),
         );
         assert_eq!(codes(&f), vec!["equivalent-duplicate"]);
     }
 
     #[test]
+    fn same_basename_in_different_directories_is_a_conflict() {
+        let f = pair(
+            json!({"command":"C:\\a\\tool.exe","args":["serve"]}),
+            json!({"command":"C:\\b\\tool.exe","args":["serve"]}),
+        );
+        assert_eq!(codes(&f), vec!["name-conflict"]);
+    }
+
+    #[test]
+    fn bare_versus_path_is_only_a_warning() {
+        let f = pair(
+            json!({"command":"tool","args":["serve"]}),
+            json!({"command":"C:\\b\\tool.exe","args":["serve"]}),
+        );
+        assert_eq!(codes(&f), vec!["equivalent-duplicate"]);
+        assert_eq!(f[0].status, Status::Warning);
+    }
+
+    #[test]
     fn version_pin_difference_is_arg_drift() {
-        let f = run(
-            vec![srv(
-                Agent::Claude,
-                "p",
-                ScopeKind::User,
-                json!({"command":"npx","args":["-y","pkg@1.0.0"]}),
-            )],
-            vec![srv(
-                Agent::Codex,
-                "p",
-                ScopeKind::User,
-                json!({"command":"npx","args":["-y","pkg@2.0.0"]}),
-            )],
+        let f = pair(
+            json!({"command":"npx","args":["-y","pkg@1.0.0"]}),
+            json!({"command":"npx","args":["-y","pkg@2.0.0"]}),
         );
         assert_eq!(codes(&f), vec!["arg-drift"]);
     }
 
     #[test]
+    fn hidden_value_difference_is_drift_without_revealing_values() {
+        let f = pair(
+            json!({"url":"https://h.example.com/mcp?api_key=AAA111"}),
+            json!({"url":"https://h.example.com/mcp?api_key=BBB222"}),
+        );
+        assert_eq!(codes(&f), vec!["arg-drift"]);
+        assert!(!f[0].message.contains("AAA111") && f[0].message.contains("not shown"));
+    }
+
+    #[test]
     fn same_name_different_server_is_conflict() {
-        let f = run(
-            vec![srv(
-                Agent::Claude,
-                "db",
-                ScopeKind::User,
-                json!({"command":"npx","args":["pkg-a"]}),
-            )],
-            vec![srv(
-                Agent::Codex,
-                "db",
-                ScopeKind::User,
-                json!({"command":"npx","args":["pkg-b"]}),
-            )],
+        let f = pair(
+            json!({"command":"npx","args":["pkg-a"]}),
+            json!({"command":"npx","args":["pkg-b"]}),
         );
         assert_eq!(codes(&f), vec!["name-conflict"]);
     }
 
     #[test]
     fn transport_mismatch_and_env_names() {
-        let f = run(
-            vec![srv(
-                Agent::Claude,
-                "g",
-                ScopeKind::User,
-                json!({"url":"https://x.example/mcp"}),
-            )],
-            vec![srv(
-                Agent::Codex,
-                "g",
-                ScopeKind::User,
-                json!({"command":"x"}),
-            )],
+        let f = pair(
+            json!({"url":"https://x.example/mcp"}),
+            json!({"command":"x"}),
         );
         assert!(codes(&f).contains(&"transport-conflict"));
-        let f = run(
-            vec![srv(
-                Agent::Claude,
-                "g",
-                ScopeKind::User,
-                json!({"command":"x","env":{"A":"1"}}),
-            )],
-            vec![srv(
-                Agent::Codex,
-                "g",
-                ScopeKind::User,
-                json!({"command":"x","env":{"B":"1"}}),
-            )],
+        let f = pair(
+            json!({"command":"x","env":{"A":"1"}}),
+            json!({"command":"x","env":{"B":"1"}}),
         );
         assert!(codes(&f).contains(&"env-drift"));
     }
 
     #[test]
     fn differing_secret_values_reported_without_values() {
-        let f = run(
-            vec![srv(
-                Agent::Claude,
-                "g",
-                ScopeKind::User,
-                json!({"command":"x","env":{"K":"secretvalue-one"}}),
-            )],
-            vec![srv(
-                Agent::Codex,
-                "g",
-                ScopeKind::User,
-                json!({"command":"x","env":{"K":"secretvalue-two"}}),
-            )],
+        let f = pair(
+            json!({"command":"x","env":{"K":"secretvalue-one"}}),
+            json!({"command":"x","env":{"K":"secretvalue-two"}}),
         );
         let hit = f.iter().find(|x| x.code == "credential-differs").unwrap();
         assert!(!hit.message.contains("secretvalue"));
+    }
+
+    #[test]
+    fn agent_variant_is_limited_to_context_style_flags() {
+        let f = pair(
+            json!({"command":"serve","args":["--context=claude-code"]}),
+            json!({"command":"serve","args":["--context=codex"]}),
+        );
+        assert_eq!(codes(&f), vec!["agent-specific-variant"]);
+        let f = pair(
+            json!({"command":"serve","args":["--data-dir=C:\\claude\\d"]}),
+            json!({"command":"serve","args":["--data-dir=C:\\codex\\d"]}),
+        );
+        assert!(!codes(&f).contains(&"agent-specific-variant"));
     }
 
     #[test]
@@ -527,7 +598,8 @@ mod tests {
                 json!({"command":"npx","args":["@m/server-filesystem"]}),
             )],
         );
-        assert!(codes(&f).contains(&"alias"));
+        let alias = f.iter().find(|x| x.code == "alias").expect("alias");
+        assert!(!alias.message.contains("server-filesystem"));
         let only = f.iter().find(|x| x.code == "agent-only").unwrap();
         assert!(only.message.contains("only-c") && !only.message.contains("fs"));
     }
@@ -554,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_servers_do_not_drift() {
+    fn non_effective_servers_do_not_drift() {
         let mut dead = srv(
             Agent::Codex,
             "g",
@@ -562,15 +634,17 @@ mod tests {
             json!({"command":"other"}),
         );
         dead.state = State::Excluded;
+        dead.effective = false;
+        let mut elsewhere = srv(Agent::Claude, "g", ScopeKind::Local, json!({"command":"y"}));
+        elsewhere.applies_here = false;
+        elsewhere.effective = false;
         let f = run(
-            vec![srv(
-                Agent::Claude,
-                "g",
-                ScopeKind::User,
-                json!({"command":"x"}),
-            )],
+            vec![
+                srv(Agent::Claude, "g", ScopeKind::User, json!({"command":"x"})),
+                elsewhere,
+            ],
             vec![dead],
         );
-        assert!(!codes(&f).contains(&"name-conflict"));
+        assert!(!codes(&f).contains(&"name-conflict") && !codes(&f).contains(&"scope-conflict"));
     }
 }

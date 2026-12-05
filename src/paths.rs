@@ -8,11 +8,20 @@ use std::path::{Path, PathBuf};
 pub struct Context {
     pub home: PathBuf,
     pub cwd: PathBuf,
+    /// Claude settings directory (`~/.claude`, or `CLAUDE_CONFIG_DIR`).
+    pub claude_dir: PathBuf,
+    /// Claude global state file (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`).
+    pub claude_json: PathBuf,
+    /// Codex home (`~/.codex`, or `CODEX_HOME`).
+    pub codex_home: PathBuf,
     pub program_data: Option<PathBuf>,
+    pub program_files: Option<PathBuf>,
 }
 
 impl Context {
+    /// Explicit `--home` wins over `CLAUDE_CONFIG_DIR` / `CODEX_HOME` (used for isolation).
     pub fn detect(home: Option<PathBuf>, cwd: Option<PathBuf>) -> anyhow::Result<Self> {
+        let explicit = home.is_some();
         let home = match home {
             Some(h) => h,
             None => std::env::var_os("USERPROFILE")
@@ -24,11 +33,46 @@ impl Context {
             Some(c) => c,
             None => std::env::current_dir()?,
         };
+        let env_dir = |k: &str| {
+            if explicit {
+                None
+            } else {
+                std::env::var_os(k)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }
+        };
+        let (claude_dir, claude_json) = match env_dir("CLAUDE_CONFIG_DIR") {
+            Some(d) => (d.clone(), d.join(".claude.json")),
+            None => (home.join(".claude"), home.join(".claude.json")),
+        };
+        let codex_home = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
         Ok(Context {
             home,
             cwd,
+            claude_dir,
+            claude_json,
+            codex_home,
             program_data: std::env::var_os("ProgramData").map(PathBuf::from),
+            // `ProgramW6432` is the 64-bit Program Files regardless of this process's bitness.
+            program_files: std::env::var_os("ProgramW6432")
+                .or_else(|| std::env::var_os("ProgramFiles"))
+                .map(PathBuf::from),
         })
+    }
+
+    /// Project root for Claude: nearest ancestor of the working directory containing `.git`,
+    /// else the working directory itself. (Claude's exact rule is not documented.)
+    pub fn project_root(&self) -> PathBuf {
+        let mut d = Some(self.cwd.as_path());
+        while let Some(dir) = d {
+            match crate::safefs::kind(&dir.join(".git")) {
+                Ok(crate::safefs::Kind::Missing) => d = dir.parent(),
+                Ok(_) => return dir.to_path_buf(),
+                Err(_) => break,
+            }
+        }
+        self.cwd.clone()
     }
 }
 

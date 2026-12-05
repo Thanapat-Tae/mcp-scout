@@ -51,8 +51,20 @@ pub enum State {
     Unknown,
 }
 
-/// One configured MCP server. `args`/`url` are already redacted; env and header
-/// values are never stored, only their names.
+/// Raw launch data. Internal only (never serialized, never printed): used for
+/// comparison, path checks and process matching. Env/header values are not kept at all.
+#[derive(Clone, Debug, Default)]
+pub struct Raw {
+    pub name: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    /// Unsanitised scope path (project directory); `scope.path` is the public rendering.
+    pub scope_path: Option<String>,
+}
+
+/// One configured MCP server. Every serialized field is allowlist-rendered
+/// (`public.rs`); raw values live in `raw`.
 #[derive(Serialize, Clone, Debug)]
 pub struct Server {
     pub agent: Agent,
@@ -65,6 +77,8 @@ pub struct Server {
     pub state_reason: Option<String>,
     /// Whether the scope applies to the working directory scanned from.
     pub applies_here: bool,
+    /// Loaded for the scanned directory: active and in scope. Drift and summaries use this.
+    pub effective: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     pub args: Vec<String>,
@@ -78,6 +92,8 @@ pub struct Server {
     /// carry different credentials. Never serialized.
     #[serde(skip)]
     pub secret_digest: u64,
+    #[serde(skip)]
+    pub raw: Raw,
     /// Install directory for plugin-provided servers (resolves `${..._PLUGIN_ROOT}`).
     #[serde(skip)]
     pub plugin_root: Option<String>,

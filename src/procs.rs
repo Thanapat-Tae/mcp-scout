@@ -1,10 +1,18 @@
 //! Running-process inspection. Read-only: reads the OS process table, never touches processes.
+//!
+//! Matching uses raw launch data internally (exact tokens or path-segment-bounded paths,
+//! never substrings). Everything printed is allowlist-rendered (`public.rs`).
+//!
+//! Scope of matching (documented): every non-disabled definition takes part regardless of
+//! whether its scope applies to the scanned directory, because a process may have been
+//! started from another project. Disabled definitions are used only to raise the
+//! "running although disabled" warning, and only when no active definition shares the name.
 
 use crate::checks::{canonical_program, launch};
-use crate::drift::{identity, signature};
+use crate::drift::{identity, signature, strip_version};
 use crate::model::*;
 use crate::paths::{looks_absolute, norm};
-use crate::redact::redact_args;
+use crate::public::{public_launch, public_name};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,7 +29,7 @@ pub struct RawProc {
     pub run_secs: u64,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct ServerRef {
     pub agent: Agent,
     pub name: String,
@@ -53,6 +61,7 @@ const RUNTIMES: &[&str] = &[
     "node", "npx", "python", "pythonw", "python3", "py", "uv", "uvx", "deno", "bun", "bunx",
     "dotnet", "java", "cmd",
 ];
+/// Exact program names (after removing the directory and `.exe`) of the agent hosts.
 const AGENT_HOSTS: &[(&str, &str)] = &[("claude", "Claude Code"), ("codex", "OpenAI Codex")];
 const HEAVY_BYTES: u64 = 1 << 30;
 
@@ -86,12 +95,12 @@ pub fn snapshot() -> anyhow::Result<Vec<RawProc>> {
         .collect())
 }
 
-/// Tokens a process must show to count as this server.
+/// Tokens a process must show to count as this server (raw, internal).
 struct Matcher {
     server: ServerRef,
     /// Distinguishing thing (package, script path or non-generic program).
     identity: String,
-    /// Every non-secret argument (strict match).
+    /// Every argument (strict match).
     args: Vec<String>,
 }
 
@@ -104,8 +113,8 @@ fn with_plugin_root(s: &Server) -> Server {
                 .iter()
                 .fold(t.to_string(), |acc, k| acc.replace(k, &root))
         };
-        s.command = s.command.as_deref().map(sub);
-        s.args = s.args.iter().map(|a| sub(a)).collect();
+        s.raw.command = s.raw.command.as_deref().map(sub);
+        s.raw.args = s.raw.args.iter().map(|a| sub(a)).collect();
     }
     s
 }
@@ -116,12 +125,11 @@ fn matcher(s: &Server) -> Option<Matcher> {
     }
     let s = &with_plugin_root(s);
     let l = launch(s)?;
-    let sig = signature(s);
-    let id = identity(&sig)?;
+    let id = identity(&signature(s))?;
     let mut args: Vec<String> = l
         .args
         .iter()
-        .filter(|a| !a.contains("<redacted>") && !a.starts_with("${"))
+        .filter(|a| !a.starts_with("${"))
         .map(|a| norm_tok(a))
         .collect();
     let prog = canonical_program(&l.program);
@@ -146,6 +154,24 @@ fn norm_tok(s: &str) -> String {
     }
 }
 
+fn strip_ext(t: &str) -> &str {
+    for ext in [".exe", ".cmd", ".bat", ".ps1", ".com"] {
+        if let Some(s) = t.strip_suffix(ext) {
+            return s;
+        }
+    }
+    t
+}
+
+/// `needle` appears in `t` as whole path segment(s): never as a substring of a name.
+fn segment_bounded(t: &str, needle: &str) -> bool {
+    let (t, n) = (t.replace('/', "\\"), needle.replace('/', "\\"));
+    t != n
+        && (t.ends_with(&format!("\\{n}"))
+            || t.contains(&format!("\\{n}\\"))
+            || t.starts_with(&format!("{n}\\")))
+}
+
 /// Process tokens: every argument plus the executable base name, normalized.
 fn proc_tokens(p: &RawProc) -> Vec<String> {
     let mut t: Vec<String> = p.cmd.iter().map(|a| norm_tok(a)).collect();
@@ -154,26 +180,31 @@ fn proc_tokens(p: &RawProc) -> Vec<String> {
 }
 
 fn match_level(m: &Matcher, toks: &[String]) -> Option<Status> {
-    let has_id = toks
+    let exact = toks
         .iter()
-        .any(|t| t == &m.identity || t.contains(&m.identity) || canonical_program(t) == m.identity);
-    if !has_id {
+        .any(|t| t == &m.identity || strip_ext(t) == m.identity || strip_version(t) == m.identity);
+    let seg = !exact && toks.iter().any(|t| segment_bounded(t, &m.identity));
+    if !exact && !seg {
         return None;
     }
-    let strict = m.args.iter().all(|a| {
-        toks.iter()
-            .any(|t| t == a || (a.len() > 6 && t.contains(a.as_str())))
-    });
-    Some(if strict {
+    let strict = m
+        .args
+        .iter()
+        .all(|a| toks.iter().any(|t| t == a || segment_bounded(t, a)));
+    // A path that merely ends with the identity (e.g. a package inside node_modules) is
+    // weaker evidence than the identity itself.
+    Some(if exact && strict {
         Status::Verified
     } else {
         Status::Warning
     })
 }
 
-fn redacted_cmdline(p: &RawProc) -> String {
-    let (args, _) = redact_args(&p.cmd);
-    let s = args.join(" ");
+fn command_line(p: &RawProc) -> String {
+    let s = match p.cmd.split_first() {
+        Some((prog, rest)) => public_launch(prog, rest),
+        None => public_name(&p.name),
+    };
     if s.chars().count() > 160 {
         format!("{}…", s.chars().take(160).collect::<String>())
     } else {
@@ -181,20 +212,24 @@ fn redacted_cmdline(p: &RawProc) -> String {
     }
 }
 
+pub fn host_of(name: &str) -> Option<&'static str> {
+    let c = canonical_program(name);
+    AGENT_HOSTS.iter().find(|(h, _)| *h == c).map(|(_, l)| *l)
+}
+
 pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceReport {
     let by_pid: HashMap<u32, &RawProc> = raw.iter().map(|p| (p.pid, p)).collect();
     let matchers: Vec<Matcher> = servers.iter().filter_map(matcher).collect();
-    let excluded: HashSet<(Agent, &str)> = servers
+    let disabled: HashSet<(Agent, &str)> = servers
         .iter()
         .filter(|s| s.state == State::Excluded)
         .map(|s| (s.agent, s.name.as_str()))
         .collect();
-    let host_of = |name: &str| {
-        AGENT_HOSTS
-            .iter()
-            .find(|(h, _)| canonical_program(name).starts_with(h))
-            .map(|(_, l)| l.to_string())
-    };
+    let active: HashSet<(Agent, &str)> = servers
+        .iter()
+        .filter(|s| s.state == State::Active)
+        .map(|s| (s.agent, s.name.as_str()))
+        .collect();
 
     let owner_of = |pid: u32| -> Option<String> {
         let mut cur = by_pid.get(&pid)?.ppid;
@@ -202,7 +237,7 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
         while let Some(pp) = cur {
             let p = by_pid.get(&pp)?;
             if let Some(o) = host_of(&p.name) {
-                return Some(o);
+                return Some(o.to_string());
             }
             cur = p.ppid;
             hops += 1;
@@ -245,8 +280,54 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
         }
         let best = hits.iter().map(|(l, _)| *l).min().unwrap();
         hits.retain(|(l, _)| *l == best);
-        matched.insert(p.pid, (best, hits.into_iter().map(|(_, s)| s).collect()));
+        let mut refs: Vec<ServerRef> = vec![];
+        for (_, r) in hits {
+            if !refs.contains(&r) {
+                refs.push(r);
+            }
+        }
+        matched.insert(p.pid, (best, refs));
     }
+
+    // Tree boundaries. The server a process belongs to is its own match, or (when it matched
+    // nothing) that of the nearest matched ancestor below an agent host.
+    let eff_refs = |pid: u32| -> Vec<ServerRef> {
+        let mut cur = Some(pid);
+        let mut hops = 0;
+        while let Some(c) = cur {
+            if let Some((_, r)) = matched.get(&c)
+                && !r.is_empty()
+            {
+                return r.clone();
+            }
+            match by_pid.get(&c) {
+                Some(p) if hops < 32 && (c == pid || host_of(&p.name).is_none()) => cur = p.ppid,
+                _ => break,
+            }
+            hops += 1;
+        }
+        vec![]
+    };
+    // A child joins its parent's tree unless it is an agent host, this tool, or a process
+    // matched to a different server.
+    let absorbs = |parent: u32, child: u32| -> bool {
+        let Some(c) = by_pid.get(&child) else {
+            return false;
+        };
+        if child == self_pid
+            || host_of(&c.name).is_some()
+            || canonical_program(&c.name) == "mcp-scout"
+        {
+            return false;
+        }
+        match matched.get(&child) {
+            Some((_, cr)) if !cr.is_empty() => {
+                let pr = eff_refs(parent);
+                !pr.is_empty() && cr.iter().any(|r| pr.contains(r))
+            }
+            _ => true,
+        }
+    };
 
     // 2. close over descendants (launcher wrappers, helpers)
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -258,9 +339,9 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
     let mut members: HashSet<u32> = matched.keys().copied().collect();
     let mut stack: Vec<u32> = members.iter().copied().collect();
     while let Some(x) = stack.pop() {
-        for c in children.get(&x).into_iter().flatten() {
-            if *c != self_pid && members.insert(*c) {
-                stack.push(*c);
+        for &c in children.get(&x).into_iter().flatten() {
+            if absorbs(x, c) && members.insert(c) {
+                stack.push(c);
             }
         }
     }
@@ -269,15 +350,17 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
     let mut trees = vec![];
     for &pid in &members {
         let p = by_pid[&pid];
-        if p.ppid.is_some_and(|pp| members.contains(&pp)) {
+        if p.ppid
+            .is_some_and(|pp| members.contains(&pp) && absorbs(pp, pid))
+        {
             continue;
         }
         let mut group = vec![pid];
         let mut i = 0;
         while i < group.len() {
-            for c in children.get(&group[i]).into_iter().flatten() {
-                if members.contains(c) {
-                    group.push(*c);
+            for &c in children.get(&group[i]).into_iter().flatten() {
+                if members.contains(&c) && absorbs(group[i], c) && !group.contains(&c) {
+                    group.push(c);
                 }
             }
             i += 1;
@@ -297,18 +380,13 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
                 continue;
             }
             for r in s {
-                if !refs.iter().any(|x| x.name == r.name && x.agent == r.agent) {
+                if !refs.contains(r) {
                     refs.push(r.clone());
                 }
             }
         }
         if let Some(o) = &owner {
-            let mine: Vec<ServerRef> = refs
-                .iter()
-                .filter(|r| r.agent.label() == o)
-                .cloned()
-                .collect();
-            refs = mine;
+            refs.retain(|r| r.agent.label() == o);
         }
         let conf = if refs.is_empty() {
             Status::Warning
@@ -317,7 +395,7 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
         };
         trees.push(McpTree {
             pid,
-            name: p.name.clone(),
+            name: public_name(&p.name),
             processes: group.len(),
             rss_mb: group.iter().map(|g| by_pid[g].rss).sum::<u64>() as f64 / 1048576.0,
             cpu_percent: group.iter().map(|g| by_pid[g].cpu).sum(),
@@ -325,10 +403,10 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
             confidence: conf,
             servers: refs,
             owner,
-            command_line: redacted_cmdline(p),
+            command_line: command_line(p),
         });
     }
-    trees.sort_by(|a, b| b.rss_mb.total_cmp(&a.rss_mb));
+    trees.sort_by(|a, b| b.rss_mb.total_cmp(&a.rss_mb).then(a.pid.cmp(&b.pid)));
 
     // 4. findings
     let mut findings = vec![];
@@ -353,7 +431,8 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
             ));
         }
         for s in &t.servers {
-            if excluded.contains(&(s.agent, s.name.as_str())) {
+            let key = (s.agent, s.name.as_str());
+            if disabled.contains(&key) && !active.contains(&key) {
                 findings.push(Finding::problem(Status::Warning, "running-but-disabled", format!("`{}` ({}) is running although its config marks it disabled/excluded (pid {})", s.name, s.agent.label(), t.pid)));
             }
         }
@@ -507,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn process_command_lines_are_redacted() {
+    fn process_command_lines_expose_no_values() {
         let servers = vec![srv("g", json!({"command":"mytool","args":["serve"]}))];
         let raw = vec![p(
             2,
@@ -519,12 +598,16 @@ mod tests {
                 "--api-key",
                 "SECRET-VALUE-123",
                 "--token=abc",
+                "--x",
+                "-DASHVALUE",
             ],
             10,
         )];
-        let r = classify(&raw, &servers, 999);
-        let j = serde_json::to_string(&r).unwrap();
-        assert!(!j.contains("SECRET-VALUE") && !j.contains("abc\""));
+        let j = serde_json::to_string(&classify(&raw, &servers, 999)).unwrap();
+        assert!(
+            !j.contains("SECRET-VALUE") && !j.contains("abc\"") && !j.contains("DASHVALUE"),
+            "{j}"
+        );
     }
 
     #[test]
@@ -593,7 +676,20 @@ mod tests {
             p(2, 0, "serena.exe", &["serena", "start-mcp-server"], 10),
             p(3, 0, "serena.exe", &["serena", "start-mcp-server"], 10),
         ];
-        let r = classify(&raw, &servers, 999);
-        assert!(r.findings.iter().any(|f| f.code == "multiple-instances"));
+        assert!(
+            classify(&raw, &servers, 999)
+                .findings
+                .iter()
+                .any(|f| f.code == "multiple-instances")
+        );
+    }
+
+    #[test]
+    fn identity_matching_is_exact_or_segment_bounded() {
+        assert!(segment_bounded("c:\\a\\x-mcp.js", "x-mcp.js"));
+        assert!(!segment_bounded("test-x-mcp.js.bak", "x-mcp.js"));
+        assert!(!segment_bounded("c:\\a\\test-x-mcp.js", "x-mcp.js"));
+        assert_eq!(host_of("codex-backup.exe"), None);
+        assert_eq!(host_of("Codex.exe"), Some("OpenAI Codex"));
     }
 }
