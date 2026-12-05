@@ -10,6 +10,26 @@
 //! * Ids are snapshot-relative: they are numbered per scan, so they can change when the
 //!   configuration changes between a `scan` and a later `diagnose`.
 //! * Nothing is written or logged; stdout belongs to the transport.
+//!
+//! Resource use is bounded at the transport boundary ([`Bounded`]), before the SDK spawns a
+//! handler for a request:
+//!
+//! * an input line (one JSON-RPC message) is at most [`MAX_FRAME_BYTES`]; a longer one is
+//!   dropped unparsed, without buffering it, and answered `Invalid request` when its id is
+//!   recoverable;
+//! * at most [`MAX_IN_FLIGHT`] requests are admitted at a time. A request holds its slot from
+//!   the moment it is read until its response has been written to stdout, or until the
+//!   client cancels it and its handler has returned. Others get the fixed busy error at once;
+//! * while that busy error cannot be written (stdout is not being read), no further input is
+//!   read, so a client that stops reading meets backpressure instead of growing the queue;
+//! * a cancelled request that is still waiting for the single diagnostic slot never starts.
+//!   A diagnostic that has started runs to completion (the blocking work cannot be
+//!   interrupted), keeping its slot until it ends;
+//! * a tool result, text and structured content together, is at most [`MAX_RESULT_BYTES`].
+//!
+//! Every JSON-RPC error that leaves the process, including the SDK's own, carries a fixed
+//! text chosen by its code; only the request id (needed for correlation) and, for an
+//! unsupported protocol version, the server's own supported versions accompany it.
 
 use crate::checks::Env;
 use crate::model::Agent;
@@ -17,20 +37,39 @@ use crate::paths::Context;
 use crate::public::{NoMatch, PublicResources, Selector};
 use crate::report::{self, Diagnosis, Report};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomRequest,
-    CustomResult, ErrorCode, ErrorData, Implementation, InitializeResult, JsonObject,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage,
+    ClientNotification, ContentBlock, CustomRequest, CustomResult, ErrorCode, ErrorData,
+    GetExtensions, Implementation, InitializeResult, JsonObject, JsonRpcMessage, ListToolsResult,
+    PaginatedRequestParams, RequestId, ServerCapabilities, ServerJsonRpcMessage, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::RequestContext;
+use rmcp::transport::Transport;
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Arguments above this size (serialized) are refused before they are inspected.
 const MAX_ARGUMENT_BYTES: usize = 1024;
-/// Results above this size (serialized) are replaced by a fixed error.
+/// A complete tool result above this size (serialized) is replaced by a fixed error.
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
+/// The longest input line (one JSON-RPC message), including its newline.
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Requests admitted and not yet fully answered.
+const MAX_IN_FLIGHT: usize = 8;
+/// The JSON-RPC error a request gets when `MAX_IN_FLIGHT` requests are already admitted
+/// (the implementation-defined server error range).
+const BUSY_CODE: i32 = -32000;
+const BUSY_TEXT: &str = "server busy; retry later";
+const TOOL_NOT_FOUND: &str = "tool not found";
+/// The requests this server answers; a malformed one is Invalid params, not unknown.
+const SERVED_METHODS: [&str; 4] = ["initialize", "ping", "tools/list", "tools/call"];
 
 const INSTRUCTIONS: &str = "Passive, read-only diagnostics for the MCP servers configured in \
 Claude Code and OpenAI Codex on this machine. Call `scan` first: it lists servers as opaque ids \
@@ -38,7 +77,8 @@ Claude Code and OpenAI Codex on this machine. Call `scan` first: it lists server
 configuration and may change when the configuration changes, so call `scan` again if \
 `diagnose` reports an unknown id. `resources` lists running MCP server processes.";
 
-/// The only failures a tool call can report. Each has one fixed code and one fixed text.
+/// The only failures a tool call can report. Each is one fixed text, sent as a text-only
+/// tool error: no structured content, which would have to match the tool's output schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fail {
     InvalidArguments,
@@ -49,15 +89,6 @@ enum Fail {
 }
 
 impl Fail {
-    fn code(self) -> &'static str {
-        match self {
-            Fail::InvalidArguments => "invalid_arguments",
-            Fail::UnknownServer => "unknown_server",
-            Fail::ProcessTableUnavailable => "process_table_unavailable",
-            Fail::ReportTooLarge => "report_too_large",
-            Fail::Internal => "internal",
-        }
-    }
     fn text(self) -> &'static str {
         match self {
             Fail::InvalidArguments => "invalid arguments; see the tool's input schema",
@@ -142,6 +173,8 @@ fn execute(ctx: &Context, env: &Env, op: Op, id: Option<&str>) -> Result<Value, 
     }
 }
 
+/// The result as sent: the report as structured content and, for clients that read only
+/// text, the same JSON as one text block. The limit applies to the whole serialized result.
 fn success(v: Value) -> Result<CallToolResult, Fail> {
     let text = serde_json::to_string(&v).map_err(|_| Fail::Internal)?;
     if text.len() > MAX_RESULT_BYTES {
@@ -149,13 +182,15 @@ fn success(v: Value) -> Result<CallToolResult, Fail> {
     }
     let mut r = CallToolResult::success(vec![ContentBlock::text(text)]);
     r.structured_content = Some(v);
-    Ok(r)
+    match serde_json::to_vec(&r) {
+        Ok(b) if b.len() <= MAX_RESULT_BYTES => Ok(r),
+        Ok(_) => Err(Fail::ReportTooLarge),
+        Err(_) => Err(Fail::Internal),
+    }
 }
 
 fn failure(f: Fail) -> CallToolResult {
-    let mut r = CallToolResult::error(vec![ContentBlock::text(f.text())]);
-    r.structured_content = Some(json!({ "error": f.code() }));
-    r
+    CallToolResult::error(vec![ContentBlock::text(f.text())])
 }
 
 fn schema_of<T: schemars::JsonSchema>() -> Arc<JsonObject> {
@@ -244,6 +279,9 @@ pub struct Scout {
     tools: Arc<Vec<Tool>>,
     /// One diagnostic at a time: bounds CPU and memory under request floods.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Diagnostics actually started (tests observe that cancelled ones never start).
+    #[cfg(test)]
+    started: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Scout {
@@ -253,14 +291,33 @@ impl Scout {
             env: Arc::new(env),
             tools: Arc::new(tools()),
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            started: Arc::default(),
         }
     }
 
     /// Validates and runs one tool call. Every failure is one of the fixed [`Fail`]s.
-    async fn run(&self, op: Op, args: Option<&JsonObject>) -> CallToolResult {
+    async fn run(
+        &self,
+        op: Op,
+        args: Option<&JsonObject>,
+        context: &RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let result = async {
             let id = validate(op, args)?;
-            let _one_at_a_time = self.gate.lock().await;
+            // One diagnostic at a time. A request cancelled while it waits never starts (the
+            // SDK discards whatever a cancelled request returns).
+            let _one_at_a_time = tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => return Err(Fail::Internal),
+                g = self.gate.lock() => g,
+            };
+            if context.ct.is_cancelled() {
+                return Err(Fail::Internal);
+            }
+            #[cfg(test)]
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (ctx, env) = (self.ctx.clone(), self.env.clone());
             let value = tokio::task::spawn_blocking(move || execute(&ctx, &env, op, id.as_deref()))
                 .await
@@ -290,27 +347,164 @@ impl ServerHandler for Scout {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(op) = Op::from_name(&request.name) else {
-            return Err(ErrorData::invalid_params("tool not found", None));
+            return Err(ErrorData::invalid_params(TOOL_NOT_FOUND, None));
         };
-        Ok(self.run(op, request.arguments.as_ref()).await.into())
+        Ok(self
+            .run(op, request.arguments.as_ref(), &context)
+            .await
+            .into())
     }
 
-    /// Anything that is not a supported request (unknown methods, and requests whose
-    /// parameters do not parse) is answered by a fixed text: the SDK's default echoes the
-    /// method name it was sent.
+    /// Requests the SDK could not type: unknown methods, and served methods whose
+    /// parameters do not parse (JSON-RPC Invalid params). Both get a fixed text.
     async fn on_custom_request(
         &self,
-        _request: CustomRequest,
+        request: CustomRequest,
         _context: RequestContext<RoleServer>,
     ) -> Result<CustomResult, ErrorData> {
-        Err(ErrorData::new(
-            ErrorCode::METHOD_NOT_FOUND,
-            "method not found",
-            None,
-        ))
+        Err(if SERVED_METHODS.contains(&request.method.as_str()) {
+            ErrorData::invalid_params("invalid params", None)
+        } else {
+            ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "method not found", None)
+        })
+    }
+}
+
+/// Replaces an outgoing error's text by the fixed text for its code and drops its data: SDK
+/// errors may interpolate request content (a requested version, a field list). The data of
+/// an unsupported-version error keeps only the server's own `supported` list, which the
+/// client needs in order to negotiate.
+fn fix_error(e: &mut ErrorData) {
+    let message = match e.code.0 {
+        -32700 => "Parse error",
+        -32600 => "Invalid request",
+        -32601 => "method not found",
+        -32602 if e.message == TOOL_NOT_FOUND => TOOL_NOT_FOUND,
+        -32602 => "invalid params",
+        -32603 => "internal error",
+        -32022 => "Unsupported protocol version",
+        BUSY_CODE => BUSY_TEXT,
+        _ => "server error",
+    };
+    let data = match e.code {
+        ErrorCode::UNSUPPORTED_PROTOCOL_VERSION => e
+            .data
+            .as_ref()
+            .and_then(|d| d.get("supported"))
+            .map(|s| json!({ "supported": s })),
+        _ => None,
+    };
+    e.message = message.into();
+    e.data = data;
+}
+
+type Refusal<E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send>>;
+
+/// The transport boundary: admission, backpressure and error texts (see the module docs).
+/// Wraps the SDK's own stdio transport, which frames, parses and writes the messages.
+struct Bounded<T: Transport<RoleServer>> {
+    inner: T,
+    slots: Arc<Semaphore>,
+    /// The slot of each admitted request whose response has not yet been handed over for
+    /// writing. The handler holds a second reference (in its request extensions), so a slot
+    /// is free only once the handler has returned and the response is written (or the
+    /// request was cancelled).
+    admitted: HashMap<RequestId, Arc<OwnedSemaphorePermit>>,
+    /// A refusal still being written. No input is read until it is out.
+    refusal: Option<Refusal<T::Error>>,
+}
+
+impl<T: Transport<RoleServer>> Bounded<T> {
+    fn new(inner: T) -> Self {
+        Bounded {
+            inner,
+            slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            admitted: HashMap::new(),
+            refusal: None,
+        }
+    }
+
+    /// Admits a request, or returns the error it is refused with.
+    fn admit(&mut self, msg: &mut ClientJsonRpcMessage) -> Option<(RequestId, ErrorData)> {
+        let JsonRpcMessage::Request(r) = msg else {
+            return None;
+        };
+        // A repeated id would let two handlers share one slot.
+        if self.admitted.contains_key(&r.id) {
+            return Some((
+                r.id.clone(),
+                ErrorData::invalid_request("Invalid request", None),
+            ));
+        }
+        match self.slots.clone().try_acquire_owned() {
+            Ok(p) => {
+                let p = Arc::new(p);
+                r.request.extensions_mut().insert(p.clone());
+                self.admitted.insert(r.id.clone(), p);
+                None
+            }
+            Err(_) => Some((
+                r.id.clone(),
+                ErrorData::new(ErrorCode(BUSY_CODE), BUSY_TEXT, None),
+            )),
+        }
+    }
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for Bounded<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        mut item: ServerJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let slot = match &mut item {
+            JsonRpcMessage::Response(r) => self.admitted.remove(&r.id),
+            JsonRpcMessage::Error(e) => {
+                fix_error(&mut e.error);
+                e.id.as_ref().and_then(|id| self.admitted.remove(id))
+            }
+            _ => None,
+        };
+        let write = self.inner.send(item);
+        async move {
+            let written = write.await;
+            drop(slot);
+            written
+        }
+    }
+
+    async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
+        loop {
+            // Kept across cancelled calls: the service loop polls `receive` in a `select!`.
+            if let Some(refusal) = self.refusal.as_mut() {
+                let written = refusal.await;
+                self.refusal = None;
+                written.ok()?;
+            }
+            let mut msg = self.inner.receive().await?;
+            if let Some((id, error)) = self.admit(&mut msg) {
+                let write = self.inner.send(JsonRpcMessage::error(error, Some(id)));
+                self.refusal = Some(Box::pin(write));
+                continue;
+            }
+            if let JsonRpcMessage::Notification(n) = &msg
+                && let ClientNotification::CancelledNotification(c) = &n.notification
+                && let Some(id) = &c.params.request_id
+            {
+                // The SDK discards a cancelled request's response; its handler keeps the
+                // slot until it returns.
+                self.admitted.remove(id);
+            }
+            return Some(msg);
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
     }
 }
 
@@ -323,16 +517,28 @@ pub fn serve_stdio(ctx: Context, env: Env) -> Result<(), &'static str> {
         .enable_all()
         .build()
         .map_err(|_| SERVE_ERROR)?;
-    let outcome = rt.block_on(async {
-        let running = Scout::new(ctx, env)
-            .serve((tokio::io::stdin(), tokio::io::stdout()))
-            .await
-            .map_err(|_| SERVE_ERROR)?;
-        running.waiting().await.map(|_| ()).map_err(|_| SERVE_ERROR)
-    });
+    let outcome = rt.block_on(serve_io(
+        Scout::new(ctx, env),
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    ));
     // A pending stdin read cannot be cancelled; do not wait for it.
     rt.shutdown_timeout(Duration::from_millis(100));
     outcome
+}
+
+/// Serves MCP over a byte-stream pair until the peer closes its input.
+async fn serve_io<R, W>(scout: Scout, read: R, write: W) -> Result<(), &'static str>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let framed = AsyncRwTransport::new_server(read, write).with_max_line_length(MAX_FRAME_BYTES);
+    let running = scout
+        .serve(Bounded::new(framed))
+        .await
+        .map_err(|_| SERVE_ERROR)?;
+    running.waiting().await.map(|_| ()).map_err(|_| SERVE_ERROR)
 }
 
 #[cfg(test)]
@@ -429,10 +635,224 @@ mod tests {
     fn failures_carry_only_fixed_text() {
         let r = failure(Fail::InvalidArguments);
         assert_eq!(r.is_error, Some(true));
+        assert_eq!(r.structured_content, None);
+        let mut v = serde_json::to_value(&r).unwrap();
+        // `resultType` exists only in 2026-07-28 and is dropped for older peers.
+        v.as_object_mut().unwrap().remove("resultType");
         assert_eq!(
-            r.structured_content,
-            Some(json!({"error": "invalid_arguments"}))
+            v,
+            json!({"content":[{"type":"text","text":Fail::InvalidArguments.text()}],"isError":true})
         );
+    }
+
+    #[test]
+    fn the_result_limit_counts_text_and_structured_content_together() {
+        // A value whose JSON is just under the limit alone, so the whole result (it appears
+        // twice, once escaped) is far over it.
+        let half = json!({"pad": "x".repeat(MAX_RESULT_BYTES - 64)});
+        assert_eq!(success(half).err(), Some(Fail::ReportTooLarge));
+        let fits = json!({"pad": "x".repeat(MAX_RESULT_BYTES / 2 - 200)});
+        let r = success(fits).unwrap();
+        assert!(serde_json::to_vec(&r).unwrap().len() <= MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn outgoing_errors_carry_fixed_texts_and_no_caller_data() {
+        let mut e = ErrorData::invalid_params(
+            "request _meta is missing or has malformed required fields: CANARY",
+            Some(json!({"echo": "CANARY"})),
+        );
+        fix_error(&mut e);
+        assert_eq!((e.message.as_ref(), &e.data), ("invalid params", &None));
+        let mut e = ErrorData::invalid_params(TOOL_NOT_FOUND, None);
+        fix_error(&mut e);
+        assert_eq!(e.message, TOOL_NOT_FOUND);
+        let mut e = ErrorData::new(
+            ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
+            "x",
+            Some(json!({"requested": "CANARY", "supported": ["2025-11-25"]})),
+        );
+        fix_error(&mut e);
+        assert_eq!(e.data, Some(json!({"supported": ["2025-11-25"]})));
+        let mut e = ErrorData::new(ErrorCode(-32099), "CANARY", Some(json!("CANARY")));
+        fix_error(&mut e);
+        assert_eq!((e.message.as_ref(), &e.data), ("server error", &None));
+    }
+
+    // ---------- the transport boundary, driven in-process over an in-memory pipe ----------
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+
+    struct Client {
+        write: WriteHalf<DuplexStream>,
+        lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
+        scout: Scout,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A server on an in-memory pipe whose buffers hold `buffer` bytes in each direction.
+    fn start(buffer: usize) -> Client {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (home, proj) = (dir.path().join("home"), dir.path().join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut ctx = Context::detect(Some(home), Some(proj)).unwrap();
+        ctx.program_data = None;
+        ctx.program_files = None;
+        let scout = Scout::new(ctx, Env::default());
+        let (client, server) = tokio::io::duplex(buffer);
+        let (sr, sw) = tokio::io::split(server);
+        tokio::spawn(serve_io(scout.clone(), sr, sw));
+        let (cr, cw) = tokio::io::split(client);
+        Client {
+            write: cw,
+            lines: BufReader::new(cr).lines(),
+            scout,
+            _dir: dir,
+        }
+    }
+
+    fn tool_call(id: u64, name: &str) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}})
+    }
+
+    impl Client {
+        async fn send(&mut self, v: Value) {
+            self.write
+                .write_all(format!("{v}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        async fn next(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(60), self.lines.next_line())
+                .await
+                .expect("a reply in time")
+                .unwrap()
+                .expect("an open stream");
+            serde_json::from_str(&line).unwrap()
+        }
+        async fn handshake(&mut self) {
+            self.send(
+                json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"t","version":"1"}}}),
+            )
+            .await;
+            assert_eq!(self.next().await["id"], 0);
+            self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await;
+        }
+        /// The replies to `n` requests, keyed by id.
+        async fn replies(&mut self, n: usize) -> std::collections::BTreeMap<u64, Value> {
+            let mut m = std::collections::BTreeMap::new();
+            while m.len() < n {
+                let v = self.next().await;
+                m.insert(v["id"].as_u64().unwrap(), v);
+            }
+            m
+        }
+        fn started(&self) -> usize {
+            self.scout.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn is_busy(v: &Value) -> bool {
+        v["error"] == json!({"code": BUSY_CODE, "message": BUSY_TEXT})
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_queued_diagnostic_never_starts() {
+        let mut c = start(1 << 20);
+        c.handshake().await;
+        // `resources` samples CPU for a fixed interval, so 2 and 3 queue behind 1.
+        for id in 1..=3 {
+            c.send(tool_call(id, "resources")).await;
+        }
+        c.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":3,"reason":"no longer needed"}}))
+            .await;
+        let r = c.replies(2).await;
+        assert_eq!(r.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        // The cancelled request is never answered, and the next reply is to a new request.
+        c.send(json!({"jsonrpc":"2.0","id":4,"method":"ping"}))
+            .await;
+        assert_eq!(c.next().await["id"], 4);
+        assert_eq!(c.started(), 2, "the cancelled diagnostic must not run");
+    }
+
+    #[tokio::test]
+    async fn requests_beyond_the_in_flight_limit_are_refused_and_capacity_returns() {
+        let mut c = start(1 << 20);
+        c.handshake().await;
+        let burst = MAX_IN_FLIGHT as u64 + 4;
+        for id in 1..=burst {
+            c.send(tool_call(id, "resources")).await;
+        }
+        let r = c.replies(burst as usize).await;
+        for (id, v) in &r {
+            if *id <= MAX_IN_FLIGHT as u64 {
+                assert!(v.get("result").is_some(), "{v}");
+            } else {
+                assert!(is_busy(v), "{v}");
+                assert!(v["error"].get("data").is_none());
+            }
+        }
+        assert_eq!(c.started(), MAX_IN_FLIGHT);
+        // Cancelling a queued request releases its slot too.
+        c.send(tool_call(100, "resources")).await;
+        c.send(tool_call(101, "resources")).await;
+        c.send(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101}}),
+        )
+        .await;
+        assert_eq!(c.next().await["id"], 100);
+        // Every slot is free again: a full batch is accepted.
+        for id in 200..200 + MAX_IN_FLIGHT as u64 {
+            c.send(tool_call(id, "scan")).await;
+        }
+        let r = c.replies(MAX_IN_FLIGHT).await;
+        assert!(r.values().all(|v| v.get("result").is_some()), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_stops_reading_stops_the_server_reading() {
+        // 8 KiB pipes: one `tools/list` reply (the output schemas) already fills one.
+        let mut c = start(8 * 1024);
+        c.handshake().await;
+        let total = 400u64;
+        let mut write = c.write;
+        let writer = tokio::spawn(async move {
+            for id in 1..=total {
+                let line = json!({"jsonrpc":"2.0","id":id,"method":"tools/list"});
+                write
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            write
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !writer.is_finished(),
+            "with nobody reading its output, the server must stop consuming input"
+        );
+        // Once the client reads again, everything completes: each request is answered once,
+        // either with the tool list or with the fixed busy error.
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < total as usize {
+            let line = tokio::time::timeout(Duration::from_secs(60), c.lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert!(v["result"]["tools"].is_array() || is_busy(&v), "{v}");
+            assert!(
+                seen.insert(v["id"].as_u64().unwrap()),
+                "answered twice: {v}"
+            );
+        }
+        c.write = writer.await.unwrap();
     }
 
     #[test]

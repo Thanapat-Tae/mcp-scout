@@ -80,8 +80,19 @@ args = ["mcp"]
 - **Fixed scope.** The home and working directories are chosen once, at startup, from the process (or the operator's `--home` / `--cwd` flags). No tool argument can change them, and unknown arguments are rejected.
 - **Ids are snapshot-relative.** `server-N` is numbered afresh by every scan, so an id is valid only for the configuration it came from and **may change when the configuration changes**. If `diagnose` answers `no server with that id`, call `scan` again.
 - **Ids only.** `diagnose` does not accept configured names, so a remote caller cannot test whether a particular server exists.
-- **Errors are fixed texts**: `invalid_arguments`, `unknown_server`, `process_table_unavailable`, `report_too_large`, `internal` (each with `structuredContent: {"error": code}`). Protocol errors answered by the MCP SDK (unknown method, malformed request) are fixed too; the one thing the SDK reflects is a protocol version string the caller itself sent.
-- **Limits.** Arguments over 1 KiB and results over 1 MiB are refused; one diagnostic runs at a time.
+- **Errors are fixed texts.** A tool that fails returns a text-only error result (`isError: true`, one fixed text, no `structuredContent`): invalid arguments, unknown id, process table unavailable, report too large, or internal. Protocol errors are JSON-RPC errors whose text is fixed by code, including the MCP SDK's own: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params or tool not found (malformed `tools/call` parameters, such as `arguments` that is not an object), `-32022` unsupported protocol version, `-32000` server busy. Only the request id is carried back, plus, for an unsupported version, the versions this server supports; nothing the caller sent is reflected.
+- **Limits and overload.**
+
+  | Limit | Value | When it is exceeded |
+  |---|---|---|
+  | Input frame (one JSON-RPC line, including its newline) | 64 KiB | Dropped without being parsed or buffered; answered `-32600` when the request id is recoverable from its first 8 KiB. The connection stays open. |
+  | Tool arguments (serialized) | 1 KiB | Tool error (invalid arguments) |
+  | Requests in flight (read and not yet fully answered) | 8 | Answered at once with `-32000 server busy; retry later`, before any handler starts. A request keeps its slot until its response is written to stdout, or until it is cancelled and its handler returns. |
+  | Busy errors waiting to be written | 1 | No more input is read until it is written. A client that stops reading stdout therefore stops the server reading stdin (backpressure) instead of growing a queue. |
+  | Diagnostics running at once | 1 | Others wait in order. A request cancelled (`notifications/cancelled`) while it waits never starts. A started diagnostic runs to completion: its blocking file and process-table reads cannot be interrupted. |
+  | Tool result (text and structured content together, serialized) | 1 MiB | Tool error (report too large) |
+
+  Worst-case memory is therefore bounded by about 8 results of at most 1 MiB, plus one 64 KiB input frame.
 - **Transport.** stdio only, for local clients. ChatGPT can reach the same command through OpenAI's Secure MCP Tunnel (`--mcp-command "mcp-scout mcp"`); setting that up, and restricting which workspace members may use the tunnel, is the operator's job and is not part of this program. Anything returned that way is sent to and retained by OpenAI, and "no authentication" on the plugin relies on the tunnel association, not on end-user identity.
 
 ## What it does

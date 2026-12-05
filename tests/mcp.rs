@@ -446,12 +446,36 @@ fn a4_a10_no_canary_in_any_output_or_error_path() {
 
 // ---------- A5 validation ----------
 
+/// A tool execution error is text only: one fixed text block, no `structuredContent` (which
+/// would have to conform to the tool's output schema).
 fn assert_tool_error(reply: &Value, code: &str, text: &str) {
     let r = &reply["result"];
-    assert_eq!(r["isError"], true, "{reply}");
-    assert_eq!(r["structuredContent"], json!({"error": code}), "{reply}");
-    assert_eq!(r["content"].as_array().unwrap().len(), 1);
-    assert_eq!(r["content"][0]["text"], text, "{reply}");
+    assert_eq!(r["isError"], true, "{code}: {reply}");
+    assert!(r.get("structuredContent").is_none(), "{code}: {reply}");
+    assert_eq!(
+        r.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["content", "isError"],
+        "{reply}"
+    );
+    assert_eq!(
+        r["content"],
+        json!([{"type": "text", "text": text}]),
+        "{code}: {reply}"
+    );
+}
+
+/// A JSON-RPC error: the request's id, a fixed code and text, and no `data`.
+fn assert_rpc_error(reply: &Value, code: i64, text: &str) {
+    assert_eq!(
+        reply.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["error", "id", "jsonrpc"],
+        "{reply}"
+    );
+    assert_eq!(
+        reply["error"],
+        json!({"code": code, "message": text}),
+        "{reply}"
+    );
 }
 
 const INVALID: &str = "invalid arguments; see the tool's input schema";
@@ -499,22 +523,23 @@ fn a5_invalid_arguments_get_the_fixed_error_and_are_never_echoed() {
             .to_string(),
     );
     lines.push(json!({"jsonrpc":"2.0","id":n+2,"method":"tools/call","params":{"name":"diagnose","arguments":null}}).to_string());
-    // `arguments` that is not an object never reaches the tool: the SDK refuses the request
-    // with its fixed protocol error.
+    // `arguments` that is not an object makes the `tools/call` parameters themselves
+    // malformed: JSON-RPC Invalid params, never reaching the tool.
     lines.push(call(n + 3, "scan", json!("CANARYARG")));
     lines.push(call(n + 4, "scan", json!(["CANARYARG"])));
-    let out = legacy(&f, &lines);
-    for i in 0..cases.len() as u64 + 2 {
-        assert_tool_error(&out.reply(i + 1), "invalid_arguments", INVALID);
+    // Each session stays within the in-flight limit.
+    for (c, chunk) in lines.chunks(MAX_IN_FLIGHT as usize).enumerate() {
+        let out = legacy(&f, chunk);
+        for k in 0..chunk.len() as u64 {
+            let id = c as u64 * MAX_IN_FLIGHT + k + 1;
+            if id <= n + 2 {
+                assert_tool_error(&out.reply(id), "invalid_arguments", INVALID);
+            } else {
+                assert_rpc_error(&out.reply(id), -32602, "invalid params");
+            }
+        }
+        assert_clean(&f, &out, "validation");
     }
-    for i in [n + 3, n + 4] {
-        let e = &out.reply(i)["error"];
-        assert_eq!(
-            (e["code"].clone(), e["message"].clone()),
-            (json!(-32601), json!("method not found"))
-        );
-    }
-    assert_clean(&f, &out, "validation");
 }
 
 #[test]
@@ -695,17 +720,15 @@ fn a11_sdk_generated_errors_are_fixed_texts() {
     for (id, code, text) in [
         (1u64, -32602, "tool not found"),
         (2, -32601, "method not found"),
-        (3, -32601, "method not found"),
-        (4, -32601, "method not found"),
+        // A served method with malformed parameters is Invalid params, not an unknown method.
+        (3, -32602, "invalid params"),
+        (4, -32602, "invalid params"),
+        // Unadvertised standard methods.
+        (5, -32601, "method not found"),
+        (6, -32601, "method not found"),
     ] {
-        let e = &out.reply(id)["error"];
-        assert_eq!(e["code"], code, "{id}");
-        assert_eq!(e["message"], text, "{id}");
-        assert!(e.get("data").is_none(), "{id}");
+        assert_rpc_error(&out.reply(id), code, text);
     }
-    // Unadvertised standard methods answer with their own constant method name.
-    assert_eq!(out.reply(5)["error"]["message"], "resources/read");
-    assert_eq!(out.reply(6)["error"]["message"], "prompts/get");
     // The server keeps serving after the malformed lines.
     assert_eq!(out.reply(9)["result"]["tools"].as_array().unwrap().len(), 3);
     assert!(out.stderr.is_empty(), "{}", out.stderr);
@@ -735,17 +758,163 @@ fn a11_errors_before_the_handshake_reveal_nothing_local() {
 }
 
 #[test]
-fn a11_unsupported_meta_version_reflects_only_the_callers_own_string() {
+fn a11_unsupported_meta_version_reflects_nothing_the_caller_sent() {
     let f = Fixture::new();
     let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
-        "io.modelcontextprotocol/protocolVersion":"1999-01-01",
+        "io.modelcontextprotocol/protocolVersion":"CANARYVERSION",
         "io.modelcontextprotocol/clientCapabilities":{}}}})
     .to_string();
     let out = serve(f.command(&["mcp"]), &[line]);
     let e = &out.reply(1)["error"];
+    assert_eq!(e["code"], -32022);
     assert_eq!(e["message"], "Unsupported protocol version");
-    assert_eq!(e["data"]["requested"], "1999-01-01");
+    // The versions this server supports are what the client needs to negotiate; the
+    // requested value is the caller's own text and is not reflected.
+    assert_eq!(
+        e["data"].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["supported"]
+    );
+    let supported = e["data"]["supported"].as_array().unwrap();
+    assert!(supported.contains(&json!("2025-11-25")) && supported.contains(&json!("2026-07-28")));
+    assert!(!out.everything().contains("CANARYVERSION"));
     assert_clean(&f, &out, "unsupported version");
+}
+
+#[test]
+fn a11_sdk_errors_never_reflect_caller_values() {
+    let f = Fixture::new();
+    let out = legacy(
+        &f,
+        &[
+            // The SDK's own texts that interpolate request content, and the request id
+            // (which correlation requires) on each.
+            json!({"jsonrpc":"2.0","id":"CANARYID-1","method":"tools/call","params":{"name":"CANARYNAME","arguments":{}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":"CANARYID-2","method":"tools/call","params":{"name":"scan","arguments":"CANARYARG"}}).to_string(),
+            json!({"jsonrpc":"2.0","id":"CANARYID-3","method":"CANARYNAME/x","params":{"CANARYARG":1}}).to_string(),
+            request(4, "tools/list"),
+        ],
+    );
+    let all = out.stdout.replace("CANARYID", "");
+    for c in ["CANARYNAME", "CANARYARG"] {
+        assert!(!all.contains(c), "{}", out.stdout);
+    }
+    for m in out.messages() {
+        if let Some(e) = m.get("error") {
+            assert!(e.get("data").is_none(), "{m}");
+            assert!(m["id"].as_str().unwrap().starts_with("CANARYID-"), "{m}");
+        }
+    }
+}
+
+// ---------- bounded transport: frames, in-flight requests, result size ----------
+
+/// Mirrors `MAX_FRAME_BYTES` in src/mcp.rs: a line, including its newline.
+const MAX_FRAME: usize = 64 * 1024;
+/// Mirrors `MAX_IN_FLIGHT` in src/mcp.rs.
+const MAX_IN_FLIGHT: u64 = 8;
+/// Mirrors `MAX_RESULT_BYTES` in src/mcp.rs.
+const MAX_RESULT: usize = 1024 * 1024;
+
+/// A `tools/call` line of exactly `len` bytes (without its newline).
+fn padded_call(id: u64, len: usize) -> String {
+    let base = call(id, "scan", json!({"pad": ""}));
+    let line = call(id, "scan", json!({"pad": "x".repeat(len - base.len())}));
+    assert_eq!(line.len(), len);
+    line
+}
+
+#[test]
+fn input_frames_are_bounded_before_parsing() {
+    let f = Fixture::new();
+    let out = legacy(
+        &f,
+        &[
+            // The largest accepted frame is parsed (and its arguments refused by the tool).
+            padded_call(1, MAX_FRAME - 1),
+            // One byte more is dropped unparsed; its id is recovered from the prefix.
+            padded_call(2, MAX_FRAME),
+            padded_call(3, 4 * MAX_FRAME),
+            call(4, "scan", json!({})),
+        ],
+    );
+    assert_tool_error(&out.reply(1), "invalid_arguments", INVALID);
+    assert_rpc_error(&out.reply(2), -32600, "Invalid request");
+    assert_rpc_error(&out.reply(3), -32600, "Invalid request");
+    assert!(structured(&out.reply(4))["servers"].is_array());
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+}
+
+#[test]
+fn a_burst_beyond_the_in_flight_limit_gets_the_fixed_busy_error() {
+    let f = Fixture::new();
+    // `resources` samples CPU for a fixed interval, so the whole burst is read before the
+    // first admitted request completes.
+    let burst = MAX_IN_FLIGHT + 4;
+    let lines: Vec<String> = (1..=burst)
+        .map(|i| call(i, "resources", json!({})))
+        .collect();
+    let out = legacy(&f, &lines);
+    for i in 1..=MAX_IN_FLIGHT {
+        assert!(structured(&out.reply(i))["trees"].is_array(), "{i}");
+    }
+    for i in MAX_IN_FLIGHT + 1..=burst {
+        assert_rpc_error(&out.reply(i), -32000, "server busy; retry later");
+    }
+}
+
+/// A fixture with `n` remote servers, so the scan result grows by a fixed step per server.
+fn sized(n: usize) -> Fixture {
+    let f = Fixture::new();
+    let servers: serde_json::Map<String, Value> = (0..n)
+        .map(|i| {
+            (
+                format!("s{i:05}"),
+                json!({"url": "https://example.com/mcp"}),
+            )
+        })
+        .collect();
+    put(
+        &f.home().join(".claude.json"),
+        &json!({ "mcpServers": servers }).to_string(),
+    );
+    f
+}
+
+fn sized_scan(n: usize) -> Value {
+    legacy(&sized(n), &[call(1, "scan", json!({}))]).reply(1)
+}
+
+#[test]
+fn the_result_limit_covers_the_complete_tool_result() {
+    // Binary search, over real stdio, for the largest configuration whose scan succeeds.
+    let (mut ok, mut over) = (0usize, 4000usize);
+    assert_tool_error(
+        &sized_scan(over),
+        "report_too_large",
+        "the report exceeds the response size limit",
+    );
+    while over - ok > 1 {
+        let mid = (ok + over) / 2;
+        if sized_scan(mid)["result"]["isError"] == json!(true) {
+            over = mid;
+        } else {
+            ok = mid;
+        }
+    }
+    let largest = sized_scan(ok);
+    let size = serde_json::to_string(&largest["result"]).unwrap().len();
+    // The complete result (text and structured content together) is within the limit, and
+    // only just: one more server crosses it.
+    assert!(size <= MAX_RESULT, "{size}");
+    assert!(
+        size > MAX_RESULT - 4096,
+        "{size}: the limit is not the boundary"
+    );
+    assert_tool_error(
+        &sized_scan(over),
+        "report_too_large",
+        "the report exceeds the response size limit",
+    );
 }
 
 // ---------- A12 schema conformance ----------
@@ -847,8 +1016,33 @@ fn a12_results_validate_against_their_output_schemas() {
             call(2, "scan", json!({})),
             call(3, "diagnose", json!({"id": id})),
             call(4, "resources", json!({})),
+            call(5, "diagnose", json!({"id": "server-99999"})),
+            call(6, "scan", json!({"x": 1})),
+            call(7, "nope", json!({})),
         ],
     );
+    // Error results carry no structured content, so no output schema applies to them;
+    // protocol errors are bare JSON-RPC error objects.
+    assert_tool_error(
+        &out.reply(5),
+        "unknown_server",
+        "no server with that id; call scan to list ids",
+    );
+    assert_tool_error(&out.reply(6), "invalid_arguments", INVALID);
+    assert_rpc_error(&out.reply(7), -32602, "tool not found");
+    for n in 2..=4 {
+        let r = &out.reply(n)["result"];
+        assert_eq!(
+            r.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["content", "isError", "structuredContent"]
+        );
+        assert_eq!(r["isError"], false);
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            &serde_json::from_str::<Value>(text).unwrap(),
+            &r["structuredContent"]
+        );
+    }
     let tools = out.reply(1)["result"]["tools"].as_array().unwrap().clone();
     for (i, n) in [(0, 2), (1, 3), (2, 4)] {
         let schema = &tools[i]["outputSchema"];

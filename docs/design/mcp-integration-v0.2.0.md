@@ -185,17 +185,19 @@ The output is `PublicResources { trees: [PublicTree], total_rss_mb, findings: [P
 
 ### 5.5 Errors
 
-Validation and engine failures are tool execution errors (`isError: true`), so the model can correct itself. Each carries `structuredContent: {"error": "<code>"}` and one fixed text. Nothing from arguments, configuration or the system is included.
+Validation and engine failures are tool execution errors (`isError: true`), so the model can correct itself. Each is text-only: one fixed text and no `structuredContent`, since structured content would have to conform to the tool's output schema. The codes below name the cases; they are not sent. Nothing from arguments, configuration or the system is included.
+
+*Revised after the review of `b068a01`:* error results were text-only from then on. Malformed `tools/call` parameters (for example `arguments` that is not an object) are JSON-RPC `-32602`, not `-32601`. Every outgoing JSON-RPC error, including the SDK's own, gets a fixed text by code, and only the request id travels back; an unsupported-version error additionally keeps the server's own `supported` list. The complete serialized result (text and structured content together) is what the 1 MiB limit measures. Transport limits (64 KiB input frames, 8 requests in flight with a fixed `-32000` busy error, backpressure on a blocked stdout, cancellation of queued work) are documented in the README and in `src/mcp.rs`.
 
 | Code | Text | When |
 |---|---|---|
 | `invalid_arguments` | `invalid arguments; see the tool's input schema` | Wrong type, unknown key, oversize, or pattern mismatch |
 | `unknown_server` | `no server with that id; call scan to list ids` | `NoMatch::Unknown` |
 | `process_table_unavailable` | `the process table is unavailable` | `procs::snapshot` failed (same text as the CLI's `PROC_ERROR`) |
-| `report_too_large` | `the report exceeds the response size limit` | Serialized result above 1 MiB |
+| `report_too_large` | `the report exceeds the response size limit` | Complete serialized result above 1 MiB |
 | `internal` | `the diagnostic could not be completed` | Serialization failure, or a panic in the blocking task |
 
-Protocol-level failures (malformed JSON-RPC, unknown method) are answered by rmcp. They can only reflect what the caller itself sent, never local data; §8 tests this boundary.
+Protocol-level failures (malformed JSON-RPC, unknown method) are answered by rmcp, and their text is replaced at the transport boundary by a fixed text per code. Neither local data nor the caller's own values are reflected; §8 tests this boundary.
 
 ## 6. Transport compatibility analysis
 
