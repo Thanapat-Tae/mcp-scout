@@ -758,25 +758,31 @@ fn a11_errors_before_the_handshake_reveal_nothing_local() {
 }
 
 #[test]
-fn a11_unsupported_meta_version_reflects_nothing_the_caller_sent() {
+fn a11_unsupported_meta_version_returns_exactly_the_required_data() {
     let f = Fixture::new();
     let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
         "io.modelcontextprotocol/protocolVersion":"CANARYVERSION",
         "io.modelcontextprotocol/clientCapabilities":{}}}})
     .to_string();
     let out = serve(f.command(&["mcp"]), &[line]);
-    let e = &out.reply(1)["error"];
+    let reply = out.reply(1);
+    assert_eq!(
+        reply.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["error", "id", "jsonrpc"]
+    );
+    let e = &reply["error"];
     assert_eq!(e["code"], -32022);
     assert_eq!(e["message"], "Unsupported protocol version");
-    // The versions this server supports are what the client needs to negotiate; the
-    // requested value is the caller's own text and is not reflected.
+    // The 2026-07-28 schema requires `{supported, requested}`: the server's own versions,
+    // and the version string the caller sent, returned there and nowhere else.
     assert_eq!(
         e["data"].as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["supported"]
+        ["requested", "supported"]
     );
+    assert_eq!(e["data"]["requested"], "CANARYVERSION");
+    assert_eq!(out.everything().matches("CANARYVERSION").count(), 1);
     let supported = e["data"]["supported"].as_array().unwrap();
     assert!(supported.contains(&json!("2025-11-25")) && supported.contains(&json!("2026-07-28")));
-    assert!(!out.everything().contains("CANARYVERSION"));
     assert_clean(&f, &out, "unsupported version");
 }
 
@@ -858,7 +864,7 @@ fn a_burst_beyond_the_in_flight_limit_gets_the_fixed_busy_error() {
         assert!(structured(&out.reply(i))["trees"].is_array(), "{i}");
     }
     for i in MAX_IN_FLIGHT + 1..=burst {
-        assert_rpc_error(&out.reply(i), -32000, "server busy; retry later");
+        assert_rpc_error(&out.reply(i), -31000, "server busy; retry later");
     }
 }
 

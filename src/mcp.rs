@@ -18,18 +18,24 @@
 //!   dropped unparsed, without buffering it, and answered `Invalid request` when its id is
 //!   recoverable;
 //! * at most [`MAX_IN_FLIGHT`] requests are admitted at a time. A request holds its slot from
-//!   the moment it is read until its response has been written to stdout, or until the
-//!   client cancels it and its handler has returned. Others get the fixed busy error at once;
+//!   the moment it is read until its response has been written to stdout or, if the client
+//!   cancelled it, discarded. Others get the fixed busy error at once;
 //! * while that busy error cannot be written (stdout is not being read), no further input is
 //!   read, so a client that stops reading meets backpressure instead of growing the queue;
-//! * a cancelled request that is still waiting for the single diagnostic slot never starts.
-//!   A diagnostic that has started runs to completion (the blocking work cannot be
-//!   interrupted), keeping its slot until it ends;
+//! * cancellation is handled at this boundary, not by the SDK, so that every response the
+//!   SDK holds still counts against the limit. A cancelled request that is still waiting for
+//!   the single diagnostic slot never starts; whatever its handler returns is discarded
+//!   unwritten when it reaches the transport, and only then is its slot free. A diagnostic
+//!   that has started runs to completion (the blocking work cannot be interrupted), keeping
+//!   its slot until it ends. A request id stays in use until then;
 //! * a tool result, text and structured content together, is at most [`MAX_RESULT_BYTES`].
 //!
 //! Every JSON-RPC error that leaves the process, including the SDK's own, carries a fixed
-//! text chosen by its code; only the request id (needed for correlation) and, for an
-//! unsupported protocol version, the server's own supported versions accompany it.
+//! text chosen by its code. Nothing else accompanies it except what the protocol requires:
+//! the request id (for correlation) and, for an unsupported protocol version (2026-07-28),
+//! the data its schema requires: `supported`, the server's own versions, and `requested`, the
+//! version string the caller sent. That one caller-supplied value is returned only in that
+//! field, is bounded by the frame limit, and carries nothing local.
 
 use crate::checks::Env;
 use crate::model::Agent;
@@ -54,6 +60,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 /// Arguments above this size (serialized) are refused before they are inspected.
 const MAX_ARGUMENT_BYTES: usize = 1024;
@@ -63,9 +70,10 @@ const MAX_RESULT_BYTES: usize = 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Requests admitted and not yet fully answered.
 const MAX_IN_FLIGHT: usize = 8;
-/// The JSON-RPC error a request gets when `MAX_IN_FLIGHT` requests are already admitted
-/// (the implementation-defined server error range).
-const BUSY_CODE: i32 = -32000;
+/// The JSON-RPC error a request gets when `MAX_IN_FLIGHT` requests are already admitted. An
+/// application-defined code: MCP 2026-07-28 asks for new codes outside the JSON-RPC reserved
+/// range (-32768 to -32000), whose -32000 to -32019 part new implementations should not use.
+const BUSY_CODE: i32 = -31000;
 const BUSY_TEXT: &str = "server busy; retry later";
 const TOOL_NOT_FOUND: &str = "tool not found";
 /// The requests this server answers; a malformed one is Invalid params, not unknown.
@@ -305,14 +313,20 @@ impl Scout {
     ) -> CallToolResult {
         let result = async {
             let id = validate(op, args)?;
-            // One diagnostic at a time. A request cancelled while it waits never starts (the
-            // SDK discards whatever a cancelled request returns).
+            // One diagnostic at a time. A request cancelled while it waits never starts
+            // (whatever a cancelled request returns is discarded, see `Bounded`).
+            let cancel = context
+                .extensions
+                .get::<Cancel>()
+                .map(|c| c.0.clone())
+                .unwrap_or_default();
             let _one_at_a_time = tokio::select! {
                 biased;
+                _ = cancel.cancelled() => return Err(Fail::Internal),
                 _ = context.ct.cancelled() => return Err(Fail::Internal),
                 g = self.gate.lock() => g,
             };
-            if context.ct.is_cancelled() {
+            if cancel.is_cancelled() || context.ct.is_cancelled() {
                 return Err(Fail::Internal);
             }
             #[cfg(test)]
@@ -374,9 +388,10 @@ impl ServerHandler for Scout {
 }
 
 /// Replaces an outgoing error's text by the fixed text for its code and drops its data: SDK
-/// errors may interpolate request content (a requested version, a field list). The data of
-/// an unsupported-version error keeps only the server's own `supported` list, which the
-/// client needs in order to negotiate.
+/// errors may interpolate request content (a requested version, a field list). The one
+/// exception is the data the 2026-07-28 schema requires of an unsupported-version error,
+/// `{supported, requested}`: the server's own versions and the version string the caller sent
+/// (needed to negotiate), and nothing else.
 fn fix_error(e: &mut ErrorData) {
     let message = match e.code.0 {
         -32700 => "Parse error",
@@ -393,8 +408,7 @@ fn fix_error(e: &mut ErrorData) {
         ErrorCode::UNSUPPORTED_PROTOCOL_VERSION => e
             .data
             .as_ref()
-            .and_then(|d| d.get("supported"))
-            .map(|s| json!({ "supported": s })),
+            .map(|d| json!({ "supported": d["supported"], "requested": d["requested"] })),
         _ => None,
     };
     e.message = message.into();
@@ -403,16 +417,27 @@ fn fix_error(e: &mut ErrorData) {
 
 type Refusal<E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send>>;
 
-/// The transport boundary: admission, backpressure and error texts (see the module docs).
-/// Wraps the SDK's own stdio transport, which frames, parses and writes the messages.
+/// Carried in an admitted request's extensions; cancelled when the client cancels it.
+#[derive(Clone)]
+struct Cancel(CancellationToken);
+
+/// A request admitted and not yet answered: its slot, and its cancellation.
+struct Admitted {
+    _slot: OwnedSemaphorePermit,
+    cancel: CancellationToken,
+}
+
+/// The transport boundary: admission, cancellation, backpressure and error texts (see the
+/// module docs). Wraps the SDK's own stdio transport, which frames, parses and writes the
+/// messages.
 struct Bounded<T: Transport<RoleServer>> {
     inner: T,
     slots: Arc<Semaphore>,
-    /// The slot of each admitted request whose response has not yet been handed over for
-    /// writing. The handler holds a second reference (in its request extensions), so a slot
-    /// is free only once the handler has returned and the response is written (or the
-    /// request was cancelled).
-    admitted: HashMap<RequestId, Arc<OwnedSemaphorePermit>>,
+    /// Each admitted request whose response has not yet reached [`Bounded::send`]. The SDK
+    /// hands every response of an admitted request to `send`, as it never sees the client's
+    /// cancellations (they are handled here), so a slot is held for exactly as long as the
+    /// handler runs and its response exists.
+    admitted: HashMap<RequestId, Admitted>,
     /// A refusal still being written. No input is read until it is out.
     refusal: Option<Refusal<T::Error>>,
 }
@@ -432,7 +457,7 @@ impl<T: Transport<RoleServer>> Bounded<T> {
         let JsonRpcMessage::Request(r) = msg else {
             return None;
         };
-        // A repeated id would let two handlers share one slot.
+        // A repeated id would let two handlers share one slot and one cancellation.
         if self.admitted.contains_key(&r.id) {
             return Some((
                 r.id.clone(),
@@ -440,10 +465,16 @@ impl<T: Transport<RoleServer>> Bounded<T> {
             ));
         }
         match self.slots.clone().try_acquire_owned() {
-            Ok(p) => {
-                let p = Arc::new(p);
-                r.request.extensions_mut().insert(p.clone());
-                self.admitted.insert(r.id.clone(), p);
+            Ok(slot) => {
+                let cancel = CancellationToken::new();
+                r.request.extensions_mut().insert(Cancel(cancel.clone()));
+                self.admitted.insert(
+                    r.id.clone(),
+                    Admitted {
+                        _slot: slot,
+                        cancel,
+                    },
+                );
                 None
             }
             Err(_) => Some((
@@ -461,18 +492,27 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Bounded<T> {
         &mut self,
         mut item: ServerJsonRpcMessage,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let slot = match &mut item {
-            JsonRpcMessage::Response(r) => self.admitted.remove(&r.id),
-            JsonRpcMessage::Error(e) => {
-                fix_error(&mut e.error);
-                e.id.as_ref().and_then(|id| self.admitted.remove(id))
-            }
+        if let JsonRpcMessage::Error(e) = &mut item {
+            fix_error(&mut e.error);
+        }
+        let id = match &item {
+            JsonRpcMessage::Response(r) => Some(&r.id),
+            JsonRpcMessage::Error(e) => e.id.as_ref(),
             _ => None,
         };
-        let write = self.inner.send(item);
+        let admitted = id.and_then(|id| self.admitted.remove(id));
+        // A cancelled request is never answered: its response is discarded here, which is
+        // also where its slot is freed.
+        let write = match &admitted {
+            Some(a) if a.cancel.is_cancelled() => None,
+            _ => Some(self.inner.send(item)),
+        };
         async move {
-            let written = write.await;
-            drop(slot);
+            let written = match write {
+                Some(write) => write.await,
+                None => Ok(()),
+            };
+            drop(admitted);
             written
         }
     }
@@ -493,11 +533,16 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for Bounded<T> {
             }
             if let JsonRpcMessage::Notification(n) = &msg
                 && let ClientNotification::CancelledNotification(c) = &n.notification
-                && let Some(id) = &c.params.request_id
+                && let Some(a) = c
+                    .params
+                    .request_id
+                    .as_ref()
+                    .and_then(|id| self.admitted.get(id))
             {
-                // The SDK discards a cancelled request's response; its handler keeps the
-                // slot until it returns.
-                self.admitted.remove(id);
+                // Not passed on: the SDK would discard the response itself, out of sight of
+                // the slot accounting. The response is discarded in `send` instead.
+                a.cancel.cancel();
+                continue;
             }
             return Some(msg);
         }
@@ -667,13 +712,24 @@ mod tests {
         let mut e = ErrorData::invalid_params(TOOL_NOT_FOUND, None);
         fix_error(&mut e);
         assert_eq!(e.message, TOOL_NOT_FOUND);
+        // The schema-required data of an unsupported version, and nothing more: the caller's
+        // version string is returned in `requested` only.
         let mut e = ErrorData::new(
             ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
-            "x",
-            Some(json!({"requested": "CANARY", "supported": ["2025-11-25"]})),
+            "CANARY",
+            Some(json!({"requested": "CANARY", "supported": ["2025-11-25"], "extra": "CANARY"})),
         );
         fix_error(&mut e);
-        assert_eq!(e.data, Some(json!({"supported": ["2025-11-25"]})));
+        assert_eq!(e.message, "Unsupported protocol version");
+        assert_eq!(
+            e.data,
+            Some(json!({"requested": "CANARY", "supported": ["2025-11-25"]}))
+        );
+        // The busy code is application-defined: outside the JSON-RPC reserved range.
+        assert!(!(-32768..=-32000).contains(&BUSY_CODE));
+        let mut e = ErrorData::new(ErrorCode(BUSY_CODE), "CANARY", Some(json!("CANARY")));
+        fix_error(&mut e);
+        assert_eq!((e.message.as_ref(), &e.data), (BUSY_TEXT, &None));
         let mut e = ErrorData::new(ErrorCode(-32099), "CANARY", Some(json!("CANARY")));
         fix_error(&mut e);
         assert_eq!((e.message.as_ref(), &e.data), ("server error", &None));
@@ -685,7 +741,7 @@ mod tests {
 
     struct Client {
         write: WriteHalf<DuplexStream>,
-        lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
+        lines: Lines,
         scout: Scout,
         _dir: tempfile::TempDir,
     }
@@ -716,6 +772,17 @@ mod tests {
         json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}})
     }
 
+    type Lines = tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>;
+
+    async fn read(lines: &mut Lines) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+            .await
+            .expect("a reply in time")
+            .unwrap()
+            .expect("an open stream");
+        serde_json::from_str(&line).unwrap()
+    }
+
     impl Client {
         async fn send(&mut self, v: Value) {
             self.write
@@ -724,12 +791,7 @@ mod tests {
                 .unwrap();
         }
         async fn next(&mut self) -> Value {
-            let line = tokio::time::timeout(Duration::from_secs(60), self.lines.next_line())
-                .await
-                .expect("a reply in time")
-                .unwrap()
-                .expect("an open stream");
-            serde_json::from_str(&line).unwrap()
+            read(&mut self.lines).await
         }
         async fn handshake(&mut self) {
             self.send(
@@ -853,6 +915,133 @@ mod tests {
             );
         }
         c.write = writer.await.unwrap();
+    }
+
+    /// An inner transport that yields scripted input and records what is written.
+    struct Scripted {
+        input: std::collections::VecDeque<ClientJsonRpcMessage>,
+        written: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl Transport<RoleServer> for Scripted {
+        type Error = std::io::Error;
+        fn send(
+            &mut self,
+            item: ServerJsonRpcMessage,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            let v = serde_json::to_value(&item).unwrap();
+            self.written.lock().unwrap().push(v);
+            std::future::ready(Ok(()))
+        }
+        async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
+            self.input.pop_front()
+        }
+        async fn close(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_holds_its_slot_until_its_response_is_disposed() {
+        let msg = |v: Value| serde_json::from_value::<ClientJsonRpcMessage>(v).unwrap();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut b = Bounded::new(Scripted {
+            input: [
+                msg(json!({"jsonrpc":"2.0","id":1,"method":"ping"})),
+                msg(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                    "params":{"requestId":1}})),
+            ]
+            .into(),
+            written: written.clone(),
+        });
+        // The handler runs and returns: its response now exists, but is not yet disposed of.
+        drop(b.receive().await.unwrap());
+        while b.receive().await.is_some() {}
+        assert_eq!(
+            b.slots.available_permits(),
+            MAX_IN_FLIGHT - 1,
+            "the cancelled request's response still counts against the budget"
+        );
+        // The same id again, while that response is undisposed.
+        b.inner
+            .input
+            .push_back(msg(json!({"jsonrpc":"2.0","id":1,"method":"ping"})));
+        while b.receive().await.is_some() {}
+        let refused = written.lock().unwrap().clone();
+        assert_eq!(
+            refused,
+            [json!({"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid request"}})],
+            "an id stays in use until its response is disposed of"
+        );
+        // The response arrives: it is discarded unwritten, and only then is the slot free.
+        let response = serde_json::from_value::<ServerJsonRpcMessage>(
+            json!({"jsonrpc":"2.0","id":1,"result":{}}),
+        )
+        .unwrap();
+        b.send(response).await.unwrap();
+        assert_eq!(
+            written.lock().unwrap().len(),
+            1,
+            "a cancelled request is never answered"
+        );
+        assert_eq!(b.slots.available_permits(), MAX_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn repeated_cancellation_against_a_stalled_reader_leaks_no_slot() {
+        // 8 KiB pipes: a few `tools/list` replies fill one.
+        let mut c = start(8 * 1024);
+        c.handshake().await;
+        let total = 400u64;
+        let mut write = c.write;
+        let writer = tokio::spawn(async move {
+            for id in 1..=total {
+                let mut lines = json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}).to_string();
+                if id % 2 == 1 {
+                    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                        "params":{"requestId":id}});
+                    lines = format!("{lines}\n{cancel}");
+                }
+                write
+                    .write_all(format!("{lines}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            write
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !writer.is_finished(),
+            "with nobody reading its output, the server must stop consuming input"
+        );
+        // Reading again, every uncancelled request is answered exactly once and a cancelled
+        // one at most once; nothing deadlocks.
+        let mut seen = std::collections::BTreeSet::new();
+        let uncancelled = (2..=total)
+            .step_by(2)
+            .collect::<std::collections::BTreeSet<_>>();
+        while !uncancelled.is_subset(&seen) {
+            let v = read(&mut c.lines).await;
+            assert!(v["result"]["tools"].is_array() || is_busy(&v), "{v}");
+            assert!(
+                seen.insert(v["id"].as_u64().unwrap()),
+                "answered twice: {v}"
+            );
+        }
+        c.write = writer.await.unwrap();
+        c.send(json!({"jsonrpc":"2.0","id":10_000,"method":"ping"}))
+            .await;
+        while c.next().await["id"] != 10_000 {}
+        // Every slot is free again, and no more than that: exactly MAX_IN_FLIGHT of a burst
+        // are admitted.
+        let burst = MAX_IN_FLIGHT as u64 + 4;
+        for id in 20_001..=20_000 + burst {
+            c.send(tool_call(id, "resources")).await;
+        }
+        let r = c.replies(burst as usize).await;
+        let admitted = r.values().filter(|v| v.get("result").is_some()).count();
+        assert_eq!(admitted, MAX_IN_FLIGHT, "{r:?}");
+        assert_eq!(r.values().filter(|v| is_busy(v)).count(), 4, "{r:?}");
     }
 
     #[test]

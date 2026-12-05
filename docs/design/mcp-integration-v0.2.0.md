@@ -115,14 +115,14 @@ MCP 2026-07-28 made the protocol stateless: no `initialize` handshake and no ses
 ### 5.1 Common rules
 
 - `inputSchema`: `type: object` and `additionalProperties: false`. Schemas are hand-written constants, so they read exactly as specified here.
-- Arguments: absent, `null` and `{}` are equivalent for parameterless tools. A serialized arguments object larger than 1 KiB is rejected before parsing.
+- Arguments: absent, `null` and `{}` are equivalent for parameterless tools. An arguments object larger than 1 KiB (re-serialized) is rejected before it is inspected. This check runs after the request has been parsed; what bounds parsing is the 64 KiB input-frame limit, applied while the line is read.
 - Annotations on all three tools: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`.
   - With these, Codex's `default_tools_approval_mode = "writes"` and ChatGPT's write-action confirmation do not prompt for these tools.
 - Result:
   - `structuredContent` holds the public type, serialized by the same serde derive as `--json`.
   - `content` holds one text item with the same JSON, which the spec recommends for backward compatibility.
   - `outputSchema` is generated from that type by schemars.
-- Size: a serialized result above 1 MiB is replaced by the fixed `report_too_large` error. The cap sits well under the tunnel's 10 MiB envelope and Codex's per-tool output budgets.
+- Size: a complete serialized tool result (text and structured content together) above 1 MiB is replaced by the fixed `report_too_large` error. The cap sits well under the tunnel's 10 MiB envelope and Codex's per-tool output budgets.
 - Titles and descriptions are static strings compiled into the binary.
 
 ### 5.2 `scan`
@@ -187,7 +187,9 @@ The output is `PublicResources { trees: [PublicTree], total_rss_mb, findings: [P
 
 Validation and engine failures are tool execution errors (`isError: true`), so the model can correct itself. Each is text-only: one fixed text and no `structuredContent`, since structured content would have to conform to the tool's output schema. The codes below name the cases; they are not sent. Nothing from arguments, configuration or the system is included.
 
-*Revised after the review of `b068a01`:* error results were text-only from then on. Malformed `tools/call` parameters (for example `arguments` that is not an object) are JSON-RPC `-32602`, not `-32601`. Every outgoing JSON-RPC error, including the SDK's own, gets a fixed text by code, and only the request id travels back; an unsupported-version error additionally keeps the server's own `supported` list. The complete serialized result (text and structured content together) is what the 1 MiB limit measures. Transport limits (64 KiB input frames, 8 requests in flight with a fixed `-32000` busy error, backpressure on a blocked stdout, cancellation of queued work) are documented in the README and in `src/mcp.rs`.
+*Revised after the review of `b068a01`:* error results were text-only from then on. Malformed `tools/call` parameters (for example `arguments` that is not an object) are JSON-RPC `-32602`, not `-32601`. Every outgoing JSON-RPC error, including the SDK's own, gets a fixed text by code, and only the request id travels back. The complete serialized result (text and structured content together) is what the 1 MiB limit measures. Transport limits (64 KiB input frames checked before parsing, 8 requests in flight with a fixed busy error, backpressure on a blocked stdout, cancellation of queued work) are documented in the README and in `src/mcp.rs`.
+
+*Revised after the review of `cac3d8f`:* an unsupported-protocol-version error (`-32022`) carries the data the 2026-07-28 schema requires, `{supported, requested}`. `requested` is the version string the caller sent. It is the single, narrowly scoped exception to never reflecting caller input: it is required by the protocol, returned only in that field, bounded by the frame limit, and carries nothing local; the message stays fixed and any other data is dropped. The busy error is `-31000`, an application-defined code outside the JSON-RPC reserved range (MCP 2026-07-28: new implementations should not use `-32000` to `-32019`, and `-32020` to `-32099` belong to the specification). Cancellation is handled at the transport boundary rather than by the SDK, so a cancelled request keeps its in-flight slot until its response has been discarded unwritten.
 
 | Code | Text | When |
 |---|---|---|
@@ -262,7 +264,7 @@ If a later version needs HTTP, it must bind to loopback only, validate `Origin`,
 | T5 | Tampering with the model's reasoning: indirect prompt injection carried in config or process data | A4 → A1/A2 | No configured text reaches output; names become `server-N`. Static instructions and descriptions. | A10 |
 | T6 | Spoofing or unauthorized remote access | A2, A3, internet | No listener. The tunnel is reachable only through OpenAI with tunnel association and Tunnels Use. The runtime key is restricted and held in the environment. Associate the tunnel only with the user's own workspace, and grant Use only to the operator. Run the tunnel only while in use. | M-C checklist; documented |
 | T7 | Tampering: writes or side effects | All | Engine is passive (existing `scanning_never_modifies_config`). No write tools. `readOnlyHint`. No subprocess execution. | A7 |
-| T8 | Denial of service: flooding, huge arguments, huge output | A1, A2 | 1 KiB argument cap, single-flight lock, 1 MiB result cap, tunnel rate limits. Engine cost is bounded by the config files and process count. | A9 |
+| T8 | Denial of service: flooding, huge arguments, huge output | A1, A2 | 64 KiB input-frame cap (before parsing), 1 KiB argument cap, 8 requests in flight with backpressure, single-flight lock, 1 MiB result cap, tunnel rate limits. Engine cost is bounded by the config files and process count. | A9 |
 | T9 | Protocol corruption: stray stdout bytes | — | Library never prints. stdout is owned by the transport. | A8 |
 | T10 | Repudiation and logging leakage | — | MCP Scout writes no logs. tunnel-client raw HTTP logging is off by default. ChatGPT app logs contain only public output. | Documented |
 | T11 | Tool poisoning or a "rug pull" | — | Static tool list compiled in. No `listChanged`. The tool set changes only with a new release. | A2 |
