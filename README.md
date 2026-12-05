@@ -4,7 +4,7 @@ Passive, read-only diagnostics for the MCP servers configured in **Claude Code**
 
 `mcp-scout` reads agent configuration files and the OS process table. It **never starts an MCP server, never probes one over the network, and never writes to any agent configuration.** Output separates what it *verified* from what it only *suspects* or *cannot know*.
 
-> Status: `0.1.0`, first private release. Passed independent review and acceptance (six review rounds); 145 automated tests pass (unit, integration and per-finding regression tests) on native Windows, with `cargo fmt`, strict Clippy and `--locked` builds clean. Smoke-tested against a real Claude Code + Codex installation. Not published to crates.io (`publish = false`).
+> Status: `0.1.0`, first private release. Passed independent review and acceptance (seven independent review rounds); 145 automated tests pass (unit, integration and per-finding regression tests) on native Windows, with `cargo fmt`, strict Clippy and `--locked` builds clean. Smoke-tested against a real Claude Code + Codex installation. Not published to crates.io (`publish = false`).
 
 ## Install
 
@@ -19,7 +19,7 @@ Copy-Item .\mcp-scout-v0.1.0-windows-x64\mcp-scout.exe "$env:USERPROFILE\.cargo\
 mcp-scout --version
 ```
 
-**From source** (Rust 1.88 or newer):
+**From source** (Rust 1.95 or newer; the minimum is set by the `sysinfo` dependency):
 
 ```powershell
 cargo install --path . --locked
