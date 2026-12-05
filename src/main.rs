@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mcp_scout::checks::Env;
 use mcp_scout::model::Agent;
 use mcp_scout::paths::Context;
+use mcp_scout::public::is_safe_label;
 use mcp_scout::report;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,7 +40,7 @@ enum Cmd {
         #[arg(long)]
         agent: Option<AgentArg>,
     },
-    /// Explain one server: definitions, findings, running processes.
+    /// Explain one server (by the name or id shown by `scan`): definitions, findings, processes.
     Diagnose {
         server: String,
         #[arg(long)]
@@ -57,38 +58,45 @@ fn agents(a: Option<AgentArg>) -> Vec<Agent> {
     }
 }
 
+fn print_json(v: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let ctx = Context::detect(cli.home, cli.cwd)?;
     let env = Env::from_process();
-    let json = |v: &dyn erased::Ser| -> Result<()> {
-        println!("{}", v.to_pretty()?);
-        Ok(())
-    };
     match cli.cmd {
         Cmd::Scan { agent } => {
-            let r = report::scan(&ctx, &env, &agents(agent));
+            let r = report::scan(&ctx, &env, &agents(agent)).report();
             if cli.json {
-                json(&r)?
+                print_json(&r)?
             } else {
-                print!("{}", report::render_scan(&r, &ctx.home))
+                print!("{}", report::render_scan(&r))
             }
         }
         Cmd::Diagnose { server, agent } => {
-            let r = report::scan(&ctx, &env, &agents(agent));
-            let res = report::resources(&r.servers)?;
-            match report::diagnose(&r, &server, &res) {
+            let s = report::scan(&ctx, &env, &agents(agent));
+            let res = report::resources(&s)?;
+            match report::diagnose(&s, &server, &res) {
                 Some(d) => {
                     if cli.json {
-                        json(&d)?
+                        print_json(&d)?
                     } else {
-                        print!("{}", report::render_diagnosis(&d, &ctx.home))
+                        print!("{}", report::render_diagnosis(&d))
                     }
                 }
                 None => {
-                    let sim = report::similar_names(&r, &server);
+                    // Echo the requested name only if it is a plain identifier.
+                    let shown = if is_safe_label(&server) {
+                        format!("`{server}`")
+                    } else {
+                        "with that name".to_string()
+                    };
+                    let sim = report::similar_names(&s, &server);
                     eprintln!(
-                        "no server named `{server}` in the effective configuration{}",
+                        "no server {shown} in the configuration{}",
                         if sim.is_empty() {
                             String::new()
                         } else {
@@ -100,10 +108,10 @@ fn run() -> Result<ExitCode> {
             }
         }
         Cmd::Resources => {
-            let r = report::scan(&ctx, &env, &agents(None));
-            let res = report::resources(&r.servers)?;
+            let s = report::scan(&ctx, &env, &agents(None));
+            let res = report::public_resources(&s, &report::resources(&s)?);
             if cli.json {
-                json(&res)?
+                print_json(&res)?
             } else {
                 print!("{}", report::render_resources(&res))
             }
@@ -112,20 +120,10 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-mod erased {
-    pub trait Ser {
-        fn to_pretty(&self) -> serde_json::Result<String>;
-    }
-    impl<T: serde::Serialize> Ser for T {
-        fn to_pretty(&self) -> serde_json::Result<String> {
-            serde_json::to_string_pretty(self)
-        }
-    }
-}
-
 fn main() -> ExitCode {
     match run() {
         Ok(c) => c,
+        // Error texts come from this program (no configuration data reaches `anyhow` errors).
         Err(e) => {
             eprintln!("error: {e:#}");
             ExitCode::from(1)

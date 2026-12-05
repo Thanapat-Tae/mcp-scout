@@ -1,6 +1,16 @@
-//! Shared data model. Everything here is safe to serialize: secrets never enter these types.
+//! Internal data model.
+//!
+//! Nothing here is serialized as-is except closed vocabularies (enums). Raw configuration
+//! values (names, commands, arguments, URLs, paths, key names) live in [`Server`] and are
+//! used only for in-memory resolution, comparison and matching. Everything that reaches
+//! output is converted by `public.rs`.
+//!
+//! Finding text is a [`Msg`]: it can only be built from string literals and closed-vocabulary
+//! arguments ([`SafeArg`]), so a configuration-derived string cannot be interpolated into a
+//! message by construction.
 
 use serde::Serialize;
+use std::path::PathBuf;
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -18,21 +28,20 @@ impl Agent {
     }
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum ScopeKind {
-    User,
+    Managed,
     Local,
     Project,
+    User,
     Plugin,
-    Managed,
 }
 
-#[derive(Serialize, Clone, Debug)]
+/// Raw scope. `path` is the project directory (local/project) or plugin id (plugin). Internal.
+#[derive(Clone, Debug)]
 pub struct Scope {
     pub kind: ScopeKind,
-    /// Project directory (local/project scopes) or plugin id (plugin scope).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
 
@@ -51,52 +60,78 @@ pub enum State {
     Unknown,
 }
 
-/// Raw launch data. Internal only (never serialized, never printed): used for
-/// comparison, path checks and process matching. Env/header values are not kept at all.
-#[derive(Clone, Debug, Default)]
-pub struct Raw {
-    pub name: String,
-    pub command: Option<String>,
-    pub args: Vec<String>,
-    pub url: Option<String>,
-    /// Unsanitised scope path (project directory); `scope.path` is the public rendering.
-    pub scope_path: Option<String>,
+/// A definition's place in the resolved configuration for the scanned directory.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// The single authoritative definition of this name for the scanned directory.
+    Effective,
+    /// Applies here but is overridden by a higher-precedence definition of the same name.
+    Shadowed,
+    /// Belongs to another project; inventory only.
+    Inapplicable,
 }
 
-/// One configured MCP server. Every serialized field is allowlist-rendered
-/// (`public.rs`); raw values live in `raw`.
-#[derive(Serialize, Clone, Debug)]
+/// Which configuration file a definition or source record came from (closed vocabulary).
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceKind {
+    ClaudeState,
+    ClaudeUserSettings,
+    ClaudeProjectSettings,
+    ClaudeLocalSettings,
+    ClaudeManagedSettings,
+    ClaudeManagedMcp,
+    ProjectMcpJson,
+    InstalledPlugins,
+    PluginMcpJson,
+    PluginManifest,
+    CodexUserConfig,
+    CodexProjectConfig,
+    Unspecified,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialSite {
+    Env,
+    Header,
+}
+
+/// One configured MCP server definition. Internal only: never serialized.
+#[derive(Clone, Debug)]
 pub struct Server {
     pub agent: Agent,
     pub name: String,
     pub scope: Scope,
-    pub source: String,
+    pub source: SourceKind,
     pub transport: Transport,
     pub state: State,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub state_reason: Option<String>,
-    /// Whether the scope applies to the working directory scanned from.
+    pub state_reason: Option<&'static str>,
+    /// Whether the definition's scope applies to the scanned directory.
     pub applies_here: bool,
-    /// Loaded for the scanned directory: active and in scope. Drift and summaries use this.
-    pub effective: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Set by `agents::resolve`.
+    pub role: Role,
     pub command: Option<String>,
     pub args: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub env_keys: Vec<String>,
     pub header_keys: Vec<String>,
-    /// Where a credential is embedded inline (names only, e.g. `env:GITHUB_TOKEN`).
-    pub inline_credentials: Vec<String>,
-    /// In-memory digest of secret material, used only to detect that two configs
-    /// carry different credentials. Never serialized.
-    #[serde(skip)]
+    pub inline_credentials: Vec<CredentialSite>,
+    /// Digest of env/header values, used only to say "values differ".
     pub secret_digest: u64,
-    #[serde(skip)]
-    pub raw: Raw,
     /// Install directory for plugin-provided servers (resolves `${..._PLUGIN_ROOT}`).
-    #[serde(skip)]
     pub plugin_root: Option<String>,
+}
+
+impl Server {
+    pub fn is_effective(&self) -> bool {
+        self.role == Role::Effective
+    }
+    /// Effective and loaded.
+    pub fn is_live(&self) -> bool {
+        self.is_effective() && self.state == State::Active
+    }
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
@@ -117,38 +152,121 @@ pub enum Severity {
     Info,
 }
 
-#[derive(Serialize, Clone, Debug)]
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Values that may appear inside a message: numbers and fixed vocabulary. Sealed, so no
+/// configuration-derived string can implement it.
+pub trait SafeArg: sealed::Sealed {
+    fn render(&self) -> String;
+}
+
+macro_rules! safe_num {
+    ($($t:ty),*) => {$(
+        impl sealed::Sealed for $t {}
+        impl SafeArg for $t {
+            fn render(&self) -> String { self.to_string() }
+        }
+    )*};
+}
+safe_num!(u8, u16, u32, u64, usize);
+
+impl sealed::Sealed for f64 {}
+impl SafeArg for f64 {
+    fn render(&self) -> String {
+        format!("{self:.0}")
+    }
+}
+impl sealed::Sealed for &'static str {}
+impl SafeArg for &'static str {
+    fn render(&self) -> String {
+        self.to_string()
+    }
+}
+impl sealed::Sealed for Agent {}
+impl SafeArg for Agent {
+    fn render(&self) -> String {
+        self.label().to_string()
+    }
+}
+
+/// Message text built only from a literal template and [`SafeArg`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Msg(String);
+
+impl Msg {
+    pub fn new(template: &'static str) -> Msg {
+        Msg(template.to_string())
+    }
+    /// Replaces the next `{}` in the template.
+    pub fn arg(mut self, a: impl SafeArg) -> Msg {
+        if let Some(i) = self.0.find("{}") {
+            self.0.replace_range(i..i + 2, &a.render());
+        }
+        self
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&'static str> for Msg {
+    fn from(s: &'static str) -> Msg {
+        Msg::new(s)
+    }
+}
+
+impl Serialize for Msg {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+/// Internal finding. `server`/`related` hold raw names; `public.rs` maps them to labels.
+#[derive(Clone, Debug)]
 pub struct Finding {
     pub status: Status,
     pub severity: Severity,
-    pub code: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: &'static str,
     pub agent: Option<Agent>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
-    pub message: String,
+    /// Another server the finding refers to (e.g. an alias in the other agent).
+    pub related: Option<(Agent, String)>,
+    pub message: Msg,
 }
 
 impl Finding {
-    pub fn new(status: Status, severity: Severity, code: &str, message: impl Into<String>) -> Self {
+    pub fn new(
+        status: Status,
+        severity: Severity,
+        code: &'static str,
+        message: impl Into<Msg>,
+    ) -> Self {
         Finding {
             status,
             severity,
-            code: code.to_string(),
+            code,
             agent: None,
             server: None,
+            related: None,
             message: message.into(),
         }
     }
-    pub fn problem(status: Status, code: &str, message: impl Into<String>) -> Self {
+    pub fn problem(status: Status, code: &'static str, message: impl Into<Msg>) -> Self {
         Self::new(status, Severity::Problem, code, message)
     }
-    pub fn info(status: Status, code: &str, message: impl Into<String>) -> Self {
+    pub fn info(status: Status, code: &'static str, message: impl Into<Msg>) -> Self {
         Self::new(status, Severity::Info, code, message)
     }
     pub fn for_server(mut self, s: &Server) -> Self {
         self.agent = Some(s.agent);
         self.server = Some(s.name.clone());
+        self
+    }
+    pub fn for_name(mut self, agent: Agent, name: &str) -> Self {
+        self.agent = Some(agent);
+        self.server = Some(name.to_string());
         self
     }
     pub fn for_agent(mut self, a: Agent) -> Self {
@@ -157,21 +275,26 @@ impl Finding {
     }
 }
 
-#[derive(Serialize, Clone, Debug)]
+/// Something left out of the effective configuration that is not a server definition.
+#[derive(Clone, Debug)]
 pub struct ExcludedItem {
     pub agent: Agent,
+    /// Raw plugin id.
     pub item: String,
-    pub reason: String,
+    pub reason: Msg,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Source {
-    pub path: String,
+    pub kind: SourceKind,
+    /// Raw location; internal only.
+    pub path: PathBuf,
     pub found: bool,
 }
 
-/// Result of discovering one agent's effective configuration.
-#[derive(Serialize, Debug)]
+/// Result of discovering one agent's configuration. `servers` is the full inventory; after
+/// `agents::resolve` every entry has a [`Role`] and exactly one per name is effective.
+#[derive(Debug)]
 pub struct AgentScan {
     pub agent: Agent,
     pub present: bool,
@@ -191,5 +314,8 @@ impl AgentScan {
             excluded: vec![],
             findings: vec![],
         }
+    }
+    pub fn effective(&self) -> impl Iterator<Item = &Server> {
+        self.servers.iter().filter(|s| s.is_effective())
     }
 }

@@ -2,7 +2,7 @@
 //! Every test uses synthetic data only. Written first and run against the original
 //! implementation to confirm each defect, then kept to prove the fix.
 
-use mcp_scout::model::{Agent, Scope, ScopeKind, Server};
+use mcp_scout::model::{Agent, Scope, ScopeKind, Server, SourceKind};
 use mcp_scout::parse::parse_server;
 use mcp_scout::procs::{RawProc, classify};
 use serde_json::{Value, json};
@@ -180,7 +180,13 @@ fn proc(pid: u32, ppid: u32, name: &str, cmd: &[&str], mb: u64) -> RawProc {
     }
 }
 fn srv(agent: Agent, name: &str, kind: ScopeKind, v: Value) -> Server {
-    parse_server(agent, name, Scope { kind, path: None }, "f", &v)
+    parse_server(
+        agent,
+        name,
+        Scope { kind, path: None },
+        SourceKind::Unspecified,
+        &v,
+    )
 }
 
 #[test]
@@ -211,7 +217,12 @@ fn f1_process_command_lines_expose_no_argument_values() {
     ];
     let r = classify(&raw, &servers, 999);
     assert_eq!(r.trees.len(), 1, "process should still be attributed");
-    let j = serde_json::to_string(&r).unwrap();
+    let labels = mcp_scout::public::Labels::build(
+        servers.iter().map(|s| s.name.as_str()),
+        std::iter::empty(),
+    );
+    let p = mcp_scout::public::resources(&r, &labels);
+    let j = serde_json::to_string(&p).unwrap() + &mcp_scout::report::render_resources(&p);
     for s in ["PROCDASH123", "weirdvalue123", "positionalsecret456"] {
         assert!(!j.contains(s), "process output leaked {s}: {j}");
     }
@@ -222,7 +233,10 @@ fn f1_process_command_lines_expose_no_argument_values() {
 #[test]
 fn f2_user_settings_approval_activates_project_mcp_json() {
     let t = T::new();
-    t.claude_json(json!({}));
+    // Project servers also need the workspace to be trusted (second review, item 3).
+    t.claude_json(
+        json!({"projects":{t.proj().display().to_string():{"hasTrustDialogAccepted":true}}}),
+    );
     put(
         &t.proj().join(".mcp.json"),
         &json!({"mcpServers":{"pj":{"command":"node","args":["x.js"]}}}).to_string(),
@@ -297,7 +311,13 @@ fn f3_codex_nested_project_override_wins() {
     );
     let v = t.scan_in(&nested);
     let x = server(&v, "codex", "x").expect("x");
-    assert!(x["args"].to_string().contains("pkg-nested"), "{x}");
+    assert_eq!(x["source"], "codex-project-config", "{x}");
+    // Arguments are not part of the public output; check the winner at library level.
+    let ctx = mcp_scout::paths::Context::detect(Some(t.home()), Some(nested.clone())).unwrap();
+    let scan = mcp_scout::agents::codex::discover(&ctx);
+    let eff: Vec<_> = scan.effective().filter(|s| s.name == "x").collect();
+    assert_eq!(eff.len(), 1);
+    assert_eq!(eff[0].args, ["-y", "pkg-nested"]);
     assert_eq!(
         v["servers"]
             .as_array()

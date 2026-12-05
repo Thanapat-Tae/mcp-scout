@@ -1,27 +1,105 @@
-//! Assembles scan/diagnose reports and renders them for humans.
+//! Assembles reports from the resolved configuration and renders them for humans.
+//!
+//! [`scan`] produces the internal [`Scan`] (one resolution per agent, see `agents::resolve`);
+//! every public artefact — [`Report`], [`Diagnosis`], resource listings and all text — is
+//! derived from it through `public.rs`, so the same boundary applies to every channel.
 
 use crate::checks::{Env, check_server};
 use crate::drift::{analyze, scope_label};
 use crate::model::*;
-use crate::paths::{Context, tilde};
-use crate::procs::{McpTree, ResourceReport};
+use crate::paths::Context;
+use crate::procs::ResourceReport;
+use crate::public::{
+    self, Labels, PublicExcluded, PublicFinding, PublicResources, PublicServer, PublicSource,
+    PublicTree,
+};
 use crate::{agents, procs};
 use serde::Serialize;
 use std::fmt::Write;
-use std::path::Path;
+
+/// Internal result of one scan. Never serialized.
+pub struct Scan {
+    pub scans: Vec<AgentScan>,
+    pub findings: Vec<Finding>,
+    pub labels: Labels,
+}
+
+impl Scan {
+    pub fn servers(&self) -> impl Iterator<Item = &Server> {
+        self.scans.iter().flat_map(|s| s.servers.iter())
+    }
+}
+
+pub fn scan(ctx: &Context, env: &Env, which: &[Agent]) -> Scan {
+    let scans: Vec<AgentScan> = which
+        .iter()
+        .map(|a| match a {
+            Agent::Claude => agents::claude::discover(ctx),
+            Agent::Codex => agents::codex::discover(ctx),
+        })
+        .collect();
+    let mut findings: Vec<Finding> = vec![];
+    for s in &scans {
+        findings.extend(s.findings.iter().cloned());
+        // Definition hygiene applies to every non-excluded definition in the inventory.
+        for srv in s.servers.iter().filter(|x| x.state != State::Excluded) {
+            findings.extend(check_server(srv, ctx, env));
+        }
+        for srv in s.effective().filter(|x| x.state == State::Unknown) {
+            findings.push(
+                Finding::info(
+                    Status::Unknown,
+                    "state-unknown",
+                    srv.state_reason
+                        .unwrap_or("load state could not be determined"),
+                )
+                .for_server(srv),
+            );
+        }
+    }
+    findings.extend(analyze(&scans.iter().collect::<Vec<_>>()));
+    findings.sort_by_key(|f| (f.severity, f.status));
+
+    let mut names: Vec<&str> = vec![];
+    let mut plugins: Vec<&str> = vec![];
+    for s in &scans {
+        for srv in &s.servers {
+            names.push(&srv.name);
+            if srv.scope.kind == ScopeKind::Plugin
+                && let Some(p) = &srv.scope.path
+            {
+                plugins.push(p);
+            }
+        }
+        plugins.extend(s.excluded.iter().map(|e| e.item.as_str()));
+    }
+    for f in &findings {
+        names.extend(f.server.as_deref());
+        names.extend(f.related.as_ref().map(|r| r.1.as_str()));
+    }
+    let labels = Labels::build(names.into_iter(), plugins.into_iter());
+    Scan {
+        scans,
+        findings,
+        labels,
+    }
+}
 
 #[derive(Serialize, Debug)]
 pub struct AgentInfo {
     pub agent: Agent,
     pub present: bool,
-    pub sources: Vec<Source>,
+    pub sources: Vec<PublicSource>,
 }
 
 #[derive(Serialize, Debug, Default)]
 pub struct Summary {
+    /// Effective definitions by state (one per name per agent).
     pub servers_active: usize,
     pub servers_excluded: usize,
     pub servers_unknown: usize,
+    /// All definitions found, including shadowed and other-project ones.
+    pub definitions: usize,
     pub verified: usize,
     pub warnings: usize,
     pub unknown: usize,
@@ -30,148 +108,157 @@ pub struct Summary {
 #[derive(Serialize, Debug)]
 pub struct Report {
     pub schema_version: u32,
-    pub cwd: String,
     pub agents: Vec<AgentInfo>,
-    pub servers: Vec<Server>,
-    pub excluded: Vec<ExcludedItem>,
-    pub findings: Vec<Finding>,
+    /// The effective configuration for the scanned directory.
+    pub servers: Vec<PublicServer>,
+    /// Every definition found, with its role.
+    pub inventory: Vec<PublicServer>,
+    pub excluded: Vec<PublicExcluded>,
+    pub findings: Vec<PublicFinding>,
     pub summary: Summary,
 }
 
-pub fn scan(ctx: &Context, env: &Env, which: &[Agent]) -> Report {
-    let mut scans: Vec<AgentScan> = which
-        .iter()
-        .map(|a| match a {
-            Agent::Claude => agents::claude::discover(ctx),
-            Agent::Codex => agents::codex::discover(ctx),
-        })
-        .collect();
-    // One resolved effective set: drift analysis and summaries use only what is loaded
-    // for this directory (active and in scope).
-    for srv in scans.iter_mut().flat_map(|s| s.servers.iter_mut()) {
-        srv.effective = srv.applies_here && srv.state == State::Active;
-    }
-    let mut findings: Vec<Finding> = vec![];
-    for s in &scans {
-        findings.extend(s.findings.iter().cloned());
-        for srv in s.servers.iter().filter(|x| x.state != State::Excluded) {
-            findings.extend(check_server(srv, ctx, env));
-            if srv.state == State::Unknown {
-                findings.push(
-                    Finding::info(
-                        Status::Unknown,
-                        "state-unknown",
-                        srv.state_reason.clone().unwrap_or_default(),
-                    )
-                    .for_server(srv),
-                );
+impl Scan {
+    pub fn report(&self) -> Report {
+        let l = &self.labels;
+        let mut summary = Summary::default();
+        for s in self.servers() {
+            summary.definitions += 1;
+            if s.is_effective() {
+                match s.state {
+                    State::Active => summary.servers_active += 1,
+                    State::Excluded => summary.servers_excluded += 1,
+                    State::Unknown => summary.servers_unknown += 1,
+                }
             }
         }
-    }
-    findings.extend(analyze(&scans.iter().collect::<Vec<_>>()));
-    findings.sort_by_key(|f| (f.severity, f.status));
-
-    let mut summary = Summary::default();
-    for s in scans.iter().flat_map(|s| &s.servers) {
-        match s.state {
-            State::Active => summary.servers_active += 1,
-            State::Excluded => summary.servers_excluded += 1,
-            State::Unknown => summary.servers_unknown += 1,
-        }
-    }
-    for f in findings.iter().filter(|f| f.severity == Severity::Problem) {
-        match f.status {
-            Status::Verified => summary.verified += 1,
-            Status::Warning => summary.warnings += 1,
-            Status::Unknown => summary.unknown += 1,
-        }
-    }
-    Report {
-        schema_version: 1,
-        cwd: ctx.cwd.display().to_string(),
-        agents: scans
+        for f in self
+            .findings
             .iter()
-            .map(|s| AgentInfo {
-                agent: s.agent,
-                present: s.present,
-                sources: s.sources.clone(),
-            })
-            .collect(),
-        excluded: scans.iter().flat_map(|s| s.excluded.clone()).collect(),
-        servers: scans.into_iter().flat_map(|s| s.servers).collect(),
-        findings,
-        summary,
+            .filter(|f| f.severity == Severity::Problem)
+        {
+            match f.status {
+                Status::Verified => summary.verified += 1,
+                Status::Warning => summary.warnings += 1,
+                Status::Unknown => summary.unknown += 1,
+            }
+        }
+        Report {
+            schema_version: 2,
+            agents: self
+                .scans
+                .iter()
+                .map(|s| AgentInfo {
+                    agent: s.agent,
+                    present: s.present,
+                    sources: s
+                        .sources
+                        .iter()
+                        .map(|x| PublicSource {
+                            kind: x.kind,
+                            found: x.found,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            servers: self
+                .servers()
+                .filter(|s| s.is_effective())
+                .map(|s| public::server(s, l))
+                .collect(),
+            inventory: self.servers().map(|s| public::server(s, l)).collect(),
+            excluded: self
+                .scans
+                .iter()
+                .flat_map(|s| s.excluded.iter())
+                .map(|e| public::excluded(e, l))
+                .collect(),
+            findings: self
+                .findings
+                .iter()
+                .map(|f| public::finding(f, l))
+                .collect(),
+            summary,
+        }
     }
 }
 
 #[derive(Serialize, Debug)]
 pub struct Diagnosis {
     pub name: String,
-    pub definitions: Vec<Server>,
-    pub findings: Vec<Finding>,
-    pub processes: Vec<McpTree>,
+    /// The definitions that are in effect for the scanned directory.
+    pub effective: Vec<PublicServer>,
+    /// Every definition with this name, with its role.
+    pub definitions: Vec<PublicServer>,
+    pub findings: Vec<PublicFinding>,
+    pub processes: Vec<PublicTree>,
 }
 
-/// Case-insensitive name match; `None` = no such server.
-pub fn diagnose(report: &Report, name: &str, resources: &ResourceReport) -> Option<Diagnosis> {
-    let definitions: Vec<Server> = report
-        .servers
-        .iter()
-        .filter(|s| s.name.eq_ignore_case(name))
-        .cloned()
-        .collect();
-    if definitions.is_empty() {
+/// Looks a server up by its public label (case-insensitive); `None` = no such server.
+pub fn diagnose(scan: &Scan, label: &str, res: &ResourceReport) -> Option<Diagnosis> {
+    let raw = scan.labels.lookup(label);
+    let mine = |n: &str| raw.contains(&n);
+    let defs: Vec<&Server> = scan.servers().filter(|s| mine(&s.name)).collect();
+    if defs.is_empty() {
         return None;
     }
-    let canon = definitions[0].name.clone();
-    let findings = report
-        .findings
-        .iter()
-        .filter(|f| f.server.as_deref().is_some_and(|s| s.eq_ignore_case(name)))
-        .cloned()
-        .collect();
-    let processes = resources
-        .trees
-        .iter()
-        .filter(|t| t.servers.iter().any(|s| s.name.eq_ignore_case(name)))
-        .cloned()
-        .collect();
+    let l = &scan.labels;
     Some(Diagnosis {
-        name: canon,
-        definitions,
-        findings,
-        processes,
+        name: l.server(&defs[0].name),
+        effective: defs
+            .iter()
+            .filter(|s| s.is_effective())
+            .map(|s| public::server(s, l))
+            .collect(),
+        definitions: defs.iter().map(|s| public::server(s, l)).collect(),
+        findings: scan
+            .findings
+            .iter()
+            .filter(|f| {
+                f.server.as_deref().is_some_and(mine)
+                    || f.related.as_ref().is_some_and(|r| mine(&r.1))
+            })
+            .map(|f| public::finding(f, l))
+            .collect(),
+        processes: res
+            .trees
+            .iter()
+            .filter(|t| t.servers.iter().any(|s| mine(&s.name)))
+            .map(|t| public::tree(t, l))
+            .collect(),
     })
 }
 
-pub fn similar_names(report: &Report, name: &str) -> Vec<String> {
-    let n = name.to_lowercase();
-    let mut v: Vec<String> = report
-        .servers
-        .iter()
-        .map(|s| s.name.clone())
-        .filter(|s| s.to_lowercase().contains(&n) || n.contains(&s.to_lowercase()))
+pub fn similar_names(scan: &Scan, label: &str) -> Vec<String> {
+    let n = label.to_lowercase();
+    let mut v: Vec<String> = scan
+        .labels
+        .all_server_labels()
+        .filter(|s| {
+            let s = s.to_lowercase();
+            !n.is_empty() && (s.contains(&n) || n.contains(&s))
+        })
+        .cloned()
         .collect();
     v.sort();
     v.dedup();
     v
 }
 
-trait EqIgnoreCase {
-    fn eq_ignore_case(&self, o: &str) -> bool;
-}
-impl EqIgnoreCase for String {
-    fn eq_ignore_case(&self, o: &str) -> bool {
-        self.eq_ignore_ascii_case(o)
-    }
-}
-impl EqIgnoreCase for str {
-    fn eq_ignore_case(&self, o: &str) -> bool {
-        self.eq_ignore_ascii_case(o)
-    }
+pub fn resources(scan: &Scan) -> anyhow::Result<ResourceReport> {
+    let servers: Vec<Server> = scan.servers().cloned().collect();
+    Ok(procs::classify(
+        &procs::snapshot()?,
+        &servers,
+        std::process::id(),
+    ))
 }
 
-// ---------- human rendering ----------
+pub fn public_resources(scan: &Scan, r: &ResourceReport) -> PublicResources {
+    public::resources(r, &scan.labels)
+}
+
+// ---------- human rendering (public types only) ----------
 
 fn tag(s: Status) -> &'static str {
     match s {
@@ -181,42 +268,67 @@ fn tag(s: Status) -> &'static str {
     }
 }
 
-fn launch_text(s: &Server) -> String {
-    let t = match s.transport {
-        Transport::Http => s.url.clone().unwrap_or_default(),
-        Transport::Stdio => format!(
-            "{} {}",
-            s.command.clone().unwrap_or_default(),
-            s.args.join(" ")
-        ),
-    };
-    let t = t.trim().to_string();
-    if t.chars().count() > 72 {
-        format!("{}…", t.chars().take(71).collect::<String>())
-    } else {
-        t
+fn launch_text(s: &PublicServer) -> String {
+    if let Some(e) = &s.endpoint {
+        let scheme = match e.scheme {
+            public::Scheme::Http => "http",
+            public::Scheme::Https => "https",
+            public::Scheme::Other => "other-scheme",
+        };
+        return format!(
+            "{scheme} endpoint ({})",
+            if e.loopback { "loopback" } else { "remote" }
+        );
+    }
+    match &s.launch {
+        Some(l) => {
+            let prog = l.program.unwrap_or(match l.program_kind {
+                public::ProgramKind::Bare => "program on PATH",
+                public::ProgramKind::Absolute => "program by absolute path",
+                public::ProgramKind::Relative => "program by relative path",
+                public::ProgramKind::Template => "program via variable",
+                public::ProgramKind::Network => "program on a network path",
+            });
+            format!("{prog} + {} arg(s)", l.arguments)
+        }
+        None => "no launch command".into(),
     }
 }
 
-fn finding_line(f: &Finding) -> String {
+fn finding_line(f: &PublicFinding) -> String {
     let who = match (&f.agent, &f.server) {
         (Some(a), Some(s)) => format!("[{}/{s}] ", a.label()),
         (Some(a), None) => format!("[{}] ", a.label()),
         (None, Some(s)) => format!("[{s}] "),
         _ => String::new(),
     };
-    format!("{} {}{} ({})", tag(f.status), who, f.message, f.code)
+    let rel = f
+        .related
+        .as_ref()
+        .map(|r| format!(" (related: {}/{})", r.agent.label(), r.name))
+        .unwrap_or_default();
+    format!(
+        "{} {}{}{} ({})",
+        tag(f.status),
+        who,
+        f.message.as_str(),
+        rel,
+        f.code
+    )
 }
 
-pub fn render_scan(r: &Report, home: &Path) -> String {
+fn scope_text(s: &PublicServer) -> String {
+    match &s.plugin {
+        Some(p) => format!("plugin:{p}"),
+        None => scope_label(s.scope).to_string(),
+    }
+}
+
+pub fn render_scan(r: &Report) -> String {
     let mut o = String::new();
-    let _ = writeln!(
-        o,
-        "mcp-scout scan  (cwd: {})",
-        tilde(Path::new(&r.cwd), home)
-    );
+    let _ = writeln!(o, "mcp-scout scan");
     for a in &r.agents {
-        let mine: Vec<&Server> = r.servers.iter().filter(|s| s.agent == a.agent).collect();
+        let mine: Vec<&PublicServer> = r.servers.iter().filter(|s| s.agent == a.agent).collect();
         if !a.present {
             let _ = writeln!(o, "\n{}: not found on this machine", a.agent.label());
             continue;
@@ -235,37 +347,42 @@ pub fn render_scan(r: &Report, home: &Path) -> String {
                 State::Excluded => "x",
                 State::Unknown => "?",
             };
-            let here = if s.applies_here {
-                ""
-            } else {
-                " (other project)"
-            };
             let _ = writeln!(
                 o,
-                " {mark} {:<22} {:<26} {}",
+                " {mark} {:<22} {:<18} {}",
                 s.name,
-                format!("{}{here}", scope_label(s)),
+                scope_text(s),
                 launch_text(s)
             );
-            if let Some(why) = &s.state_reason {
+            if let Some(why) = s.state_reason {
                 let _ = writeln!(o, "      ↳ {why}");
             }
         }
+        let other = r
+            .inventory
+            .iter()
+            .filter(|s| s.agent == a.agent && s.role != Role::Effective)
+            .count();
+        if other > 0 {
+            let _ = writeln!(
+                o,
+                "   + {other} other definition(s) not in effect here (shadowed or other projects; see --json inventory)"
+            );
+        }
     }
-    let problems: Vec<&Finding> = r
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::Problem)
-        .collect();
     let _ = writeln!(
         o,
         "\nFindings: {} verified, {} warnings, {} unknown",
         r.summary.verified, r.summary.warnings, r.summary.unknown
     );
-    for f in &problems {
+    for f in r
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Problem)
+    {
         let _ = writeln!(o, "  {}", finding_line(f));
     }
-    let infos: Vec<&Finding> = r
+    let infos: Vec<&PublicFinding> = r
         .findings
         .iter()
         .filter(|f| f.severity == Severity::Info)
@@ -291,33 +408,55 @@ pub fn render_scan(r: &Report, home: &Path) -> String {
     if !r.excluded.is_empty() {
         let _ = writeln!(o, "\nExcluded from the effective configuration");
         for e in &r.excluded {
-            let _ = writeln!(o, "  {} · {}: {}", e.agent.label(), e.item, e.reason);
+            let _ = writeln!(
+                o,
+                "  {} · {}: {}",
+                e.agent.label(),
+                e.item,
+                e.reason.as_str()
+            );
         }
     }
     o
 }
 
-pub fn render_diagnosis(d: &Diagnosis, home: &Path) -> String {
+fn role_text(r: Role) -> &'static str {
+    match r {
+        Role::Effective => "effective",
+        Role::Shadowed => "shadowed",
+        Role::Inapplicable => "other project",
+    }
+}
+
+pub fn render_diagnosis(d: &Diagnosis) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "mcp-scout diagnose {}", d.name);
     for s in &d.definitions {
         let _ = writeln!(
             o,
-            "\n{} · {} · {:?} · {:?}",
+            "\n{} · {} · {} · {:?} · {:?}",
             s.agent.label(),
-            scope_label(s),
+            scope_text(s),
+            role_text(s.role),
             s.transport,
             s.state
         );
-        let _ = writeln!(o, "  source:  {}", tilde(Path::new(&s.source), home));
         let _ = writeln!(o, "  launch:  {}", launch_text(s));
-        if !s.env_keys.is_empty() {
-            let _ = writeln!(o, "  env:     {} (values hidden)", s.env_keys.join(", "));
+        if s.env_vars > 0 {
+            let _ = writeln!(
+                o,
+                "  env:     {} variable(s) (names and values hidden)",
+                s.env_vars
+            );
         }
-        if !s.header_keys.is_empty() {
-            let _ = writeln!(o, "  headers: {} (values hidden)", s.header_keys.join(", "));
+        if s.headers > 0 {
+            let _ = writeln!(
+                o,
+                "  headers: {} header(s) (names and values hidden)",
+                s.headers
+            );
         }
-        if let Some(w) = &s.state_reason {
+        if let Some(w) = s.state_reason {
             let _ = writeln!(o, "  state:   {w}");
         }
     }
@@ -336,21 +475,35 @@ pub fn render_diagnosis(d: &Diagnosis, home: &Path) -> String {
         );
     }
     for t in &d.processes {
-        let _ = writeln!(
-            o,
-            "  pid {} · {} procs · {:.0} MB · {:.1}% cpu · {} · {}",
-            t.pid,
-            t.processes,
-            t.rss_mb,
-            t.cpu_percent,
-            t.owner.clone().unwrap_or("no agent ancestor".into()),
-            tag(t.confidence).trim()
-        );
+        let _ = writeln!(o, "  {}", tree_line(t));
     }
     o
 }
 
-pub fn render_resources(r: &ResourceReport) -> String {
+fn tree_line(t: &PublicTree) -> String {
+    let name = if t.servers.is_empty() {
+        "(unconfigured)".to_string()
+    } else {
+        t.servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    format!(
+        "{} {:<20} pid {:<6} {:>2} procs {:>7.0} MB {:>6.1}% cpu  up {:<7} {}",
+        tag(t.confidence).trim_end().chars().next().unwrap(),
+        name,
+        t.pid,
+        t.processes,
+        t.rss_mb,
+        t.cpu_percent,
+        fmt_age(t.uptime_secs),
+        t.owner.map_or("no agent ancestor", |a| a.label())
+    )
+}
+
+pub fn render_resources(r: &PublicResources) -> String {
     let mut o = String::new();
     let _ = writeln!(
         o,
@@ -362,29 +515,7 @@ pub fn render_resources(r: &ResourceReport) -> String {
         let _ = writeln!(o, "  no MCP server processes found");
     }
     for t in &r.trees {
-        let name = if t.servers.is_empty() {
-            "(unconfigured)".to_string()
-        } else {
-            t.servers
-                .iter()
-                .map(|s| s.name.clone())
-                .collect::<Vec<_>>()
-                .join("|")
-        };
-        let _ = writeln!(
-            o,
-            "  {} {:<20} pid {:<6} {:>2} procs {:>7.0} MB {:>6.1}% cpu  up {:<7} {}",
-            tag(t.confidence).trim_end().chars().next().unwrap(),
-            name,
-            t.pid,
-            t.processes,
-            t.rss_mb,
-            t.cpu_percent,
-            fmt_age(t.uptime_secs),
-            t.owner
-                .clone()
-                .unwrap_or_else(|| "no agent ancestor".into())
-        );
+        let _ = writeln!(o, "  {}", tree_line(t));
     }
     if !r.findings.is_empty() {
         let _ = writeln!(o, "\nFindings");
@@ -394,7 +525,7 @@ pub fn render_resources(r: &ResourceReport) -> String {
     }
     let _ = writeln!(
         o,
-        "\n  V = matched a configured server, W = heuristic match"
+        "\n  V = matched one configured server, W = heuristic match, U = ambiguous match"
     );
     o
 }
@@ -406,12 +537,4 @@ fn fmt_age(s: u64) -> String {
         3600..=86399 => format!("{}h{}m", s / 3600, s % 3600 / 60),
         _ => format!("{}d", s / 86400),
     }
-}
-
-pub fn resources(servers: &[Server]) -> anyhow::Result<ResourceReport> {
-    Ok(procs::classify(
-        &procs::snapshot()?,
-        servers,
-        std::process::id(),
-    ))
 }

@@ -5,7 +5,7 @@
 //! configuration, process matching, SemVer, and heuristic certainty. All data is
 //! synthetic; no test contacts a network share (junctions point at local temp dirs).
 
-use mcp_scout::model::{Agent, Scope, ScopeKind, Server, Status};
+use mcp_scout::model::{Agent, Scope, ScopeKind, Server, SourceKind, Status};
 use mcp_scout::parse::parse_server;
 use mcp_scout::procs::{RawProc, classify};
 use serde_json::{Value, json};
@@ -88,7 +88,9 @@ fn servers<'a>(v: &'a Value, agent: &str, name: &str) -> Vec<&'a Value> {
         .collect()
 }
 fn active(v: &Value, agent: &str, name: &str) -> bool {
-    servers(v, agent, name).iter().any(|s| s["state"] == "active")
+    servers(v, agent, name)
+        .iter()
+        .any(|s| s["state"] == "active")
 }
 fn findings<'a>(v: &'a Value, code: &str) -> Vec<&'a Value> {
     v["findings"]
@@ -135,7 +137,9 @@ fn junction(link: &Path, target: &Path) {
 /// markers use a credential shape (which must become an opaque identifier).
 fn injection_fixture() -> T {
     let t = T::new();
-    let cache = t.home().join(".claude/plugins/cache/zqxcanary31/zqxcanary30");
+    let cache = t
+        .home()
+        .join(".claude/plugins/cache/zqxcanary31/zqxcanary30");
     let live = cache.join("zqxcanary34");
     put(
         &live.join(".mcp.json"),
@@ -152,7 +156,10 @@ fn injection_fixture() -> T {
                 "deniedMcpServers":[{"serverName":"zqxcanary32"},{"serverUrl":"https://zqxcanary33/*"}]})
         .to_string(),
     );
-    put(&t.proj().join(".claude/settings.local.json"), "{\"zqxcanary44\": ");
+    put(
+        &t.proj().join(".claude/settings.local.json"),
+        "{\"zqxcanary44\": ",
+    );
     put(
         &t.proj().join(".mcp.json"),
         &json!({"mcpServers":{"inj-proj":{"command":"node","args":["zqxcanary37"]}}}).to_string(),
@@ -176,7 +183,9 @@ fn injection_fixture() -> T {
                 "enabledMcpjsonServers":["inj-proj","zqxcanary29"],"disabledMcpServers":["zqxcanary28"]}
         }
     }));
-    let ccache = t.home().join(".codex/plugins/cache/zqxcanary42/zqxcanary41");
+    let ccache = t
+        .home()
+        .join(".codex/plugins/cache/zqxcanary42/zqxcanary41");
     put(
         &ccache.join("1.0.0/.mcp.json"),
         &json!({"mcpServers":{"cplug":{"command":"node","args":["zqxcanary47.js"]}}}).to_string(),
@@ -225,8 +234,13 @@ fn injected_secrets_never_reach_any_command_or_channel() {
         .iter()
         .map(|s| s["name"].as_str().unwrap().to_string())
         .collect();
-    for want in ["inj-args", "inj-url", "inj-env", "inj-frag", "plug", "cplug"] {
-        assert!(ids.iter().any(|i| i == want), "{want} not discovered: {ids:?}");
+    for want in [
+        "inj-args", "inj-url", "inj-env", "inj-frag", "plug", "cplug",
+    ] {
+        assert!(
+            ids.iter().any(|i| i == want),
+            "{want} not discovered: {ids:?}"
+        );
     }
     assert!(ids.len() >= 12, "fixture under-discovered: {ids:?}");
     assert!(!findings(&v, "unreadable-config").is_empty());
@@ -259,7 +273,10 @@ fn injected_secrets_never_reach_any_command_or_channel() {
 #[test]
 fn unknown_server_name_errors_do_not_echo_config_or_input_secrets() {
     let t = injection_fixture();
-    let o = t.cmd(&["diagnose", "ghp_ZQXCANARYINPUT0123456789abcdefghij"], INJ_ENV);
+    let o = t.cmd(
+        &["diagnose", "ghp_ZQXCANARYINPUT0123456789abcdefghij"],
+        INJ_ENV,
+    );
     assert_eq!(o.status.code(), Some(2));
     assert_clean("diagnose <secret-shaped input>", &text(&o));
 }
@@ -318,7 +335,8 @@ fn configured_paths_through_junctions_are_unknown_not_verified() {
     let v = t.scan();
     assert!(finding(&v, "command-missing", "absent").is_none());
     for n in ["present", "absent"] {
-        let f = finding(&v, "remote-path-skipped", n).unwrap_or_else(|| panic!("{n}: {}", v["findings"]));
+        let f = finding(&v, "remote-path-skipped", n)
+            .unwrap_or_else(|| panic!("{n}: {}", v["findings"]));
         assert_eq!(f["status"], "unknown");
     }
 }
@@ -334,7 +352,11 @@ fn claude_project_disable_applies_to_user_scope_definition() {
     }));
     t.codex("[mcp_servers.x]\ncommand = \"npx\"\nargs = [\"-y\", \"pkg-b\"]\n");
     let v = t.scan();
-    assert!(!active(&v, "claude", "x"), "{:?}", servers(&v, "claude", "x"));
+    assert!(
+        !active(&v, "claude", "x"),
+        "{:?}",
+        servers(&v, "claude", "x")
+    );
     for code in ["arg-drift", "name-conflict"] {
         assert!(
             finding(&v, code, "x").is_none(),
@@ -360,7 +382,9 @@ fn claude_project_servers_need_workspace_trust() {
         &t.proj().join(".mcp.json"),
         &json!({"mcpServers":{"pj":{"command":"node"}}}).to_string(),
     );
-    t.claude_json(json!({"projects":{t.proj().display().to_string():{"enableAllProjectMcpServers":true}}}));
+    t.claude_json(
+        json!({"projects":{t.proj().display().to_string():{"enableAllProjectMcpServers":true}}}),
+    );
     assert!(!active(&t.scan(), "claude", "pj"), "untrusted workspace");
     t.claude_json(json!({"projects":{t.proj().display().to_string():
         {"enableAllProjectMcpServers":true,"hasTrustDialogAccepted":true}}}));
@@ -380,7 +404,10 @@ fn claude_managed_denial_applies_to_managed_servers() {
         &json!({"deniedMcpServers":[{"serverName":"m"}]}).to_string(),
     );
     let v = t.scan();
-    assert!(!active(&v, "claude", "m"), "denylist has absolute precedence");
+    assert!(
+        !active(&v, "claude", "m"),
+        "denylist has absolute precedence"
+    );
     assert!(active(&v, "claude", "k"));
 }
 
@@ -452,7 +479,7 @@ fn srv(agent: Agent, name: &str, v: Value) -> Server {
             kind: ScopeKind::User,
             path: None,
         },
-        "f",
+        SourceKind::Unspecified,
         &v,
     )
 }
@@ -464,18 +491,36 @@ fn flag_value_pairs_and_order_must_match() {
         "x",
         json!({"command":"mytool","args":["serve","--port","80","--host","lo"]}),
     )];
-    let swapped = proc(2, 0, "mytool.exe", &["mytool", "serve", "--port", "lo", "--host", "80"]);
+    let swapped = proc(
+        2,
+        0,
+        "mytool.exe",
+        &["mytool", "serve", "--port", "lo", "--host", "80"],
+    );
     let r = classify(&[swapped], &s, 999);
     assert!(
         r.trees.iter().all(|t| t.confidence != Status::Verified),
         "swapped flag values verified: {:?}",
         r.trees
     );
-    let exact = proc(3, 0, "mytool.exe", &["mytool", "serve", "--port", "80", "--host", "lo"]);
+    let exact = proc(
+        3,
+        0,
+        "mytool.exe",
+        &["mytool", "serve", "--port", "80", "--host", "lo"],
+    );
     let r = classify(&[exact], &s, 999);
     assert_eq!(r.trees[0].confidence, Status::Verified);
-    let eq = proc(4, 0, "mytool.exe", &["mytool", "serve", "--port=80", "--host=lo"]);
-    assert_eq!(classify(&[eq], &s, 999).trees[0].confidence, Status::Verified);
+    let eq = proc(
+        4,
+        0,
+        "mytool.exe",
+        &["mytool", "serve", "--port=80", "--host=lo"],
+    );
+    assert_eq!(
+        classify(&[eq], &s, 999).trees[0].confidence,
+        Status::Verified
+    );
 }
 
 #[test]
@@ -486,7 +531,11 @@ fn owner_agent_is_resolved_before_ranking_candidates() {
             "cl",
             json!({"command":"node","args":["C:\\a\\srv.js","--flag"]}),
         ),
-        srv(Agent::Codex, "cx", json!({"command":"node","args":["srv.js"]})),
+        srv(
+            Agent::Codex,
+            "cx",
+            json!({"command":"node","args":["srv.js"]}),
+        ),
     ];
     let raw = vec![
         proc(1, 0, "codex.exe", &["codex"]),
@@ -494,14 +543,21 @@ fn owner_agent_is_resolved_before_ranking_candidates() {
     ];
     let r = classify(&raw, &s, 999);
     assert_eq!(r.trees.len(), 1);
-    let names: Vec<_> = r.trees[0].servers.iter().map(|x| (x.agent, x.name.clone())).collect();
+    let names: Vec<_> = r.trees[0]
+        .servers
+        .iter()
+        .map(|x| (x.agent, x.name.clone()))
+        .collect();
     assert_eq!(names, vec![(Agent::Codex, "cx".to_string())]);
 }
 
 #[test]
 fn ambiguous_matches_are_unknown_not_verified() {
     let d = json!({"command":"serena","args":["start-mcp-server"]});
-    let s = vec![srv(Agent::Claude, "a", d.clone()), srv(Agent::Claude, "b", d)];
+    let s = vec![
+        srv(Agent::Claude, "a", d.clone()),
+        srv(Agent::Claude, "b", d),
+    ];
     let raw = vec![
         proc(1, 0, "claude.exe", &["claude"]),
         proc(2, 1, "serena.exe", &["serena", "start-mcp-server"]),
@@ -556,7 +612,54 @@ fn heuristic_path_findings_are_warnings() {
         ("path-missing", "out"),
         ("suspicious-scope", "root"),
     ] {
-        let f = finding(&v, code, name).unwrap_or_else(|| panic!("{code}/{name}: {}", v["findings"]));
+        let f =
+            finding(&v, code, name).unwrap_or_else(|| panic!("{code}/{name}: {}", v["findings"]));
         assert_eq!(f["status"], "warning", "{code}/{name}");
     }
+}
+
+/// The process table is another input channel: process names, command lines and the
+/// server names they match must not reach the public resource view (JSON or text).
+#[test]
+fn injected_process_data_never_reaches_resource_output() {
+    let secret_name = "ghp_ZQXCANARYPROC50abcdefghijklmnopqrs";
+    let servers = vec![
+        srv(
+            Agent::Claude,
+            secret_name,
+            json!({"command":"node","args":[r"C:\zqxcanary51\srv.js"]}),
+        ),
+        srv(
+            Agent::Claude,
+            "plain",
+            json!({"command":"node","args":[r"C:\zqxcanary55\plain.js"]}),
+        ),
+    ];
+    let raw = vec![
+        proc(1, 0, "claude.exe", &["claude"]),
+        proc(
+            2,
+            1,
+            "zqxcanary54.exe",
+            &["node", r"C:\zqxcanary51\srv.js", "--token", "zqxcanary52"],
+        ),
+        proc(
+            3,
+            1,
+            "node.exe",
+            &["node", r"C:\zqxcanary53\mcp-server\index.js"],
+        ),
+    ];
+    let r = classify(&raw, &servers, 999);
+    // Positive controls: both processes were recognised and one was attributed.
+    assert_eq!(r.trees.len(), 2, "{r:?}");
+    assert!(r.trees.iter().any(|t| t.servers.len() == 1), "{r:?}");
+    let labels = mcp_scout::public::Labels::build(
+        servers.iter().map(|s| s.name.as_str()),
+        std::iter::empty(),
+    );
+    let p = mcp_scout::public::resources(&r, &labels);
+    let out = serde_json::to_string(&p).unwrap() + &mcp_scout::report::render_resources(&p);
+    assert!(out.contains("server-1"), "{out}");
+    assert_clean("resources (library)", &out);
 }

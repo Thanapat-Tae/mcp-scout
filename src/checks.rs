@@ -1,10 +1,14 @@
 //! Passive per-server checks. Nothing here executes a server. Filesystem tests go through
-//! `safefs` (non-local paths are skipped and reported `unknown`); messages are built only
-//! from allowlisted renderings (`public.rs`), never from raw launch data.
+//! `safefs` (unsafe locations are skipped and reported `unknown`). Messages are fixed
+//! templates (`Msg`): no configured value, path or variable name is ever interpolated.
+//!
+//! Certainty: `verified` only for a direct observation that establishes a defect (an absolute
+//! command that does not exist, a project directory that is gone). Path-shape heuristics
+//! (temporary, cache or version-specific locations, suspicious scopes, missing argument
+//! paths that may be outputs) are `warning`.
 
 use crate::model::*;
 use crate::paths::{Context, is_drive_root, looks_absolute, norm};
-use crate::public::{public_name, public_path, public_url, split_command_line};
 use crate::safefs::{self, Kind};
 use regex::Regex;
 use std::net::IpAddr;
@@ -50,10 +54,10 @@ pub fn canonical_program(p: &str) -> String {
 }
 
 pub fn launch(s: &Server) -> Option<Launch> {
-    let program = s.raw.command.clone()?;
+    let program = s.command.clone()?;
     let mut l = Launch {
         program,
-        args: s.raw.args.clone(),
+        args: s.args.clone(),
     };
     if canonical_program(&l.program) == "cmd" {
         let i = l
@@ -76,6 +80,33 @@ pub fn launch(s: &Server) -> Option<Launch> {
         };
     }
     Some(l)
+}
+
+/// Splits a Windows-style command line into tokens, honouring double quotes.
+pub fn split_command_line(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut any = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                in_q = !in_q;
+                any = true;
+            }
+            c if c.is_whitespace() && !in_q => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Looks `prog` up on `env.path`. The flag is true when a PATH directory could not be
@@ -134,31 +165,31 @@ static FRAGILE: LazyLock<Vec<Fragile>> = LazyLock::new(|| {
     vec![
         f(
             "ephemeral-npx-cache",
-            Status::Verified,
+            Status::Warning,
             r"(?i)[\\/]_npx[\\/][0-9a-f]{8,}",
             "hashed npx cache directory; npm may delete or rotate it",
         ),
         f(
             "ephemeral-temp",
-            Status::Verified,
+            Status::Warning,
             r"(?i)[\\/](temp|tmp)[\\/]",
             "temporary directory; contents are not durable",
         ),
         f(
             "ephemeral-uv-archive",
-            Status::Verified,
+            Status::Warning,
             r"(?i)[\\/]archive-v\d+[\\/][a-z0-9_-]{8,}",
             "uv cache archive; hashed and prunable",
         ),
         f(
             "ephemeral-dlx",
-            Status::Verified,
+            Status::Warning,
             r"(?i)[\\/](dlx|bunx-\d+)[\\/-]",
             "pnpm/bun one-shot download cache",
         ),
         f(
             "ephemeral-shell-session",
-            Status::Verified,
+            Status::Warning,
             r"(?i)fnm_multishells",
             "per-shell fnm path; disappears with that shell",
         ),
@@ -251,13 +282,9 @@ fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-/// Host part of an `http://` URL (userinfo, port, path, query, fragment removed).
-fn http_host(url: &str) -> Option<String> {
-    let rest = url
-        .trim()
-        .get(..7)
-        .filter(|p| p.eq_ignore_ascii_case("http://"))
-        .map(|_| &url.trim()[7..])?;
+/// Host part of a `scheme://` URL (userinfo, port, path, query, fragment removed).
+fn url_host(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     Some(if let Some(r) = hostport.strip_prefix('[') {
@@ -267,6 +294,16 @@ fn http_host(url: &str) -> Option<String> {
     })
 }
 
+pub fn is_loopback_url(url: &str) -> bool {
+    url_host(url).is_some_and(|h| is_loopback_host(&h))
+}
+
+fn is_plain_http(url: &str) -> bool {
+    url.trim()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
 pub fn check_server(s: &Server, ctx: &Context, env: &Env) -> Vec<Finding> {
     let mut out = vec![];
     if s.state == State::Excluded {
@@ -274,21 +311,30 @@ pub fn check_server(s: &Server, ctx: &Context, env: &Env) -> Vec<Finding> {
     }
     out.extend(scope_findings(s, ctx));
     for c in &s.inline_credentials {
+        let site = match c {
+            CredentialSite::Env => "an environment",
+            CredentialSite::Header => "a header",
+        };
         out.push(
-            Finding::problem(Status::Verified, "inline-credential", format!("credential stored inline in config ({c}); value hidden. Prefer an environment-variable reference")).for_server(s),
+            Finding::problem(
+                Status::Verified,
+                "inline-credential",
+                Msg::new("credential stored inline in config ({} value); value hidden. Prefer an environment-variable reference").arg(site),
+            )
+            .for_server(s),
         );
     }
     match s.transport {
         Transport::Http => {
-            if let Some(u) = &s.raw.url
-                && let Some(host) = http_host(u)
-                && !is_loopback_host(&host)
+            if let Some(u) = &s.url
+                && is_plain_http(u)
+                && !is_loopback_url(u)
             {
                 out.push(
                     Finding::problem(
                         Status::Verified,
                         "insecure-transport",
-                        format!("remote server over plain http: {}", public_url(u)),
+                        "remote server over plain http (not loopback)",
                     )
                     .for_server(s),
                 );
@@ -316,14 +362,14 @@ fn target(p: &str, ctx: &Context) -> Target {
 
 fn launch_findings(s: &Server, ctx: &Context, env: &Env) -> Vec<Finding> {
     let mut out = vec![];
+    let mut add = |st: Status, code: &'static str, m: Msg| {
+        out.push(Finding::problem(st, code, m).for_server(s))
+    };
     let Some(l) = launch(s) else {
-        out.push(
-            Finding::problem(
-                Status::Unknown,
-                "no-command",
-                "stdio server without a resolvable command",
-            )
-            .for_server(s),
+        add(
+            Status::Unknown,
+            "no-command",
+            "stdio server without a resolvable command".into(),
         );
         return out;
     };
@@ -332,78 +378,74 @@ fn launch_findings(s: &Server, ctx: &Context, env: &Env) -> Vec<Finding> {
     // Existence of the executable.
     if !agent_template(&l.program) {
         match expand(&l.program) {
-            Err(var) => out.push(
-                Finding::problem(
-                    Status::Unknown,
-                    "unresolved-variable",
-                    format!(
-                        "command uses variable {}, not set in this shell",
-                        public_name(&var)
-                    ),
-                )
-                .for_server(s),
+            Err(_) => add(
+                Status::Unknown,
+                "unresolved-variable",
+                "the command uses an environment variable that is not set in this shell".into(),
             ),
-            Ok(p) if looks_absolute(&p) || p.contains(['\\', '/']) => {
-                let shown = public_path(&l.program);
-                match target(&p, ctx) {
-                    Target::Path(f) => match safefs::kind(&f) {
-                        Err(_) => skipped = true,
-                        Ok(Kind::Missing) => out.push(Finding::problem(Status::Verified, "command-missing", format!("executable does not exist: {shown}")).for_server(s)),
-                        Ok(Kind::Dir) => out.push(Finding::problem(Status::Verified, "command-not-file", format!("command is a directory, not an executable: {shown}")).for_server(s)),
-                        Ok(_) => {}
-                    },
-                    Target::Relative(f) => match safefs::kind(&f) {
-                        Err(_) => skipped = true,
-                        Ok(Kind::Missing) => out.push(
-                            Finding::problem(Status::Unknown, "command-relative-unresolved", format!("relative command {shown} not found under the scanned directory; the agent's launch directory is not known")).for_server(s),
-                        ),
-                        Ok(Kind::Dir) => out.push(Finding::problem(Status::Verified, "command-not-file", format!("command is a directory, not an executable: {shown}")).for_server(s)),
-                        Ok(_) => {}
-                    },
-                }
-            }
+            Ok(p) if looks_absolute(&p) || p.contains(['\\', '/']) => match target(&p, ctx) {
+                Target::Path(f) => match safefs::kind(&f) {
+                    Err(_) => skipped = true,
+                    Ok(Kind::Missing) => add(
+                        Status::Verified,
+                        "command-missing",
+                        "the configured executable path does not exist".into(),
+                    ),
+                    Ok(Kind::Dir) => add(
+                        Status::Verified,
+                        "command-not-file",
+                        "the configured command is a directory, not an executable".into(),
+                    ),
+                    Ok(_) => {}
+                },
+                Target::Relative(f) => match safefs::kind(&f) {
+                    Err(_) => skipped = true,
+                    Ok(Kind::Missing) => add(
+                        Status::Unknown,
+                        "command-relative-unresolved",
+                        "relative command not found under the scanned directory; the agent's launch directory is not known".into(),
+                    ),
+                    Ok(Kind::Dir) => add(
+                        Status::Verified,
+                        "command-not-file",
+                        "the configured command is a directory, not an executable".into(),
+                    ),
+                    Ok(_) => {}
+                },
+            },
             Ok(p) => {
                 let (found, path_skipped) = resolve_on_path(&p, env);
                 if found.is_none() {
                     let (st, why) = if path_skipped {
                         (
                             Status::Unknown,
-                            "some PATH directories were not inspected (not on a verified local fixed drive)",
+                            "some PATH entries could not be inspected safely",
                         )
                     } else {
                         (Status::Warning, "the agent may use a different PATH")
                     };
-                    out.push(
-                        Finding::problem(
-                            st,
-                            "command-not-on-path",
-                            format!(
-                                "`{}` not found on this shell's PATH ({why})",
-                                public_name(&p)
-                            ),
-                        )
-                        .for_server(s),
+                    add(
+                        st,
+                        "command-not-on-path",
+                        Msg::new("the command was not found on this shell's PATH ({})").arg(why),
                     );
                 }
             }
         }
     }
 
-    // Absolute script/binary arguments must exist.
-    for a in &l.args {
+    // Absolute path arguments. A missing one may be an output the server creates: warning.
+    for (i, a) in l.args.iter().enumerate() {
         if agent_template(a) || url_like(a) {
             continue;
         }
         if looks_absolute(a) && !a.contains(['*', '?']) && Path::new(a).extension().is_some() {
             match safefs::kind(Path::new(a)) {
                 Err(_) => skipped = true,
-                Ok(Kind::Missing) => out.push(
-                    Finding::problem(
-                        Status::Verified,
-                        "path-missing",
-                        format!("argument path does not exist: {}", public_path(a)),
-                    )
-                    .for_server(s),
+                Ok(Kind::Missing) => add(
+                    Status::Warning,
+                    "path-missing",
+                    Msg::new("argument #{} names a path that does not exist").arg(i + 1),
                 ),
                 Ok(_) => {}
             }
@@ -419,18 +461,23 @@ fn launch_findings(s: &Server, ctx: &Context, env: &Env) -> Vec<Finding> {
         for f in FRAGILE.iter() {
             if f.re.is_match(text) && !seen.contains(&f.code) {
                 seen.push(f.code);
-                out.push(Finding::problem(f.status, f.code, f.why.to_string()).for_server(s));
+                add(f.status, f.code, f.why.into());
             }
         }
     }
     if skipped {
-        out.push(remote_skipped(s, "command or argument paths"));
+        out.push(remote_skipped(s));
     }
     out
 }
 
-fn remote_skipped(s: &Server, what: &str) -> Finding {
-    Finding::problem(Status::Unknown, "remote-path-skipped", format!("not inspected: {what} not on a verified local fixed drive (no network or removable-media access is attempted)")).for_server(s)
+fn remote_skipped(s: &Server) -> Finding {
+    Finding::problem(
+        Status::Unknown,
+        "remote-path-skipped",
+        crate::agents::NOT_INSPECTED,
+    )
+    .for_server(s)
 }
 
 pub fn scope_findings(s: &Server, ctx: &Context) -> Vec<Finding> {
@@ -438,12 +485,11 @@ pub fn scope_findings(s: &Server, ctx: &Context) -> Vec<Finding> {
     if !matches!(s.scope.kind, ScopeKind::Local | ScopeKind::Project) {
         return out;
     }
-    let Some(p) = &s.raw.scope_path else {
+    let Some(p) = &s.scope.path else {
         return out;
     };
-    let shown = public_path(p);
     let n = norm(p);
-    let mut add = |st: Status, code: &str, msg: String| {
+    let mut add = |st: Status, code: &'static str, msg: &'static str| {
         out.push(Finding::problem(st, code, msg).for_server(s))
     };
     static SYSTEM: LazyLock<Regex> = LazyLock::new(|| {
@@ -452,40 +498,36 @@ pub fn scope_findings(s: &Server, ctx: &Context) -> Vec<Finding> {
     static TEMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(temp|tmp)(\\|$)").unwrap());
     if is_drive_root(p) {
         add(
-            Status::Verified,
+            Status::Warning,
             "suspicious-scope",
-            format!("scoped to a drive root ({shown}); applies to everything under it"),
+            "scoped to a drive root; likely created by launching the agent from the wrong folder",
         );
     } else if SYSTEM.is_match(&n) {
         add(
-            Status::Verified,
+            Status::Warning,
             "suspicious-scope",
-            format!(
-                "scoped to a system directory ({shown}); likely created by launching the agent from the wrong folder"
-            ),
+            "scoped to a system directory; likely created by launching the agent from the wrong folder",
         );
     } else if n == norm(&ctx.home.display().to_string()) {
         add(
-            Status::Verified,
+            Status::Warning,
             "suspicious-scope",
-            format!(
-                "scoped to the whole user profile ({shown}); applies to every project under it"
-            ),
+            "scoped to the whole user profile directory",
         );
     } else if TEMP.is_match(&n) {
         add(
             Status::Warning,
             "suspicious-scope",
-            format!("scoped to a temporary directory ({shown})"),
+            "scoped to a temporary directory",
         );
     } else if s.scope.kind == ScopeKind::Local {
         match safefs::kind(Path::new(p)) {
             Ok(Kind::Missing) => add(
                 Status::Verified,
                 "orphaned-scope",
-                format!("project directory no longer exists ({shown}); this server can never load"),
+                "the project directory no longer exists; this definition can never load",
             ),
-            Err(_) => out.push(remote_skipped(s, "the project directory")),
+            Err(_) => out.push(remote_skipped(s)),
             Ok(_) => {}
         }
     }
@@ -506,12 +548,12 @@ mod tests {
                 kind: ScopeKind::User,
                 path: None,
             },
-            "f",
+            SourceKind::Unspecified,
             &v,
         )
     }
-    fn codes(f: &[Finding]) -> Vec<String> {
-        f.iter().map(|x| x.code.clone()).collect()
+    fn codes(f: &[Finding]) -> Vec<&'static str> {
+        f.iter().map(|x| x.code).collect()
     }
     fn ctx() -> Context {
         let home = PathBuf::from("C:\\Users\\me");
@@ -541,14 +583,14 @@ mod tests {
     }
 
     #[test]
-    fn npx_hash_cache_is_ephemeral_verified() {
+    fn npx_hash_cache_is_an_ephemeral_warning() {
         let s = srv(
             json!({"command":"node","args":["C:\\Users\\me\\AppData\\Local\\npm-cache\\_npx\\8f3a1c2b9d4e5f60\\node_modules\\x\\i.js"]}),
         );
         let f = check_server(&s, &ctx(), &env());
         assert!(
             f.iter()
-                .any(|x| x.code == "ephemeral-npx-cache" && x.status == Status::Verified),
+                .any(|x| x.code == "ephemeral-npx-cache" && x.status == Status::Warning),
             "{:?}",
             codes(&f)
         );
@@ -642,7 +684,6 @@ mod tests {
                 kind,
                 path: Some(p.into()),
             };
-            s.raw.scope_path = Some(p.into());
             scope_findings(&s, &ctx())
         };
         assert!(!mk("C:/WINDOWS/System32", ScopeKind::Local).is_empty());
@@ -661,7 +702,7 @@ mod tests {
         let f = check_server(&s, &ctx(), &env());
         let hit: Vec<_> = f.iter().filter(|x| x.code == "inline-credential").collect();
         assert_eq!(hit.len(), 1);
-        assert!(!hit[0].message.contains("supersecret"));
+        assert!(!hit[0].message.as_str().contains("supersecret"));
     }
 
     #[test]
@@ -687,5 +728,18 @@ mod tests {
             &env(),
         );
         assert!(!f.iter().any(|x| x.code == "ephemeral-temp"));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_command_line;
+
+    #[test]
+    fn command_line_split() {
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\nodejs\node.exe" srv.js --x "a b""#),
+            vec![r"C:\Program Files\nodejs\node.exe", "srv.js", "--x", "a b"]
+        );
     }
 }

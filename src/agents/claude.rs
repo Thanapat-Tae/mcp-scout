@@ -1,18 +1,20 @@
 //! Claude Code adapter.
 //!
 //! Sources (all read-only, all through `safefs`): the global state file (`~/.claude.json`, or
-//! `$CLAUDE_CONFIG_DIR/.claude.json`) for user + local-scope servers; settings layers
-//! (user, project, project-local, managed) for plugin enablement, MCP approvals and
-//! allow/deny rules; `installed_plugins.json` (the live install path); `.mcp.json` from the
-//! working directory up to the project root; and the managed policy files.
+//! `$CLAUDE_CONFIG_DIR/.claude.json`) for user + local-scope servers, the per-project entry
+//! (trust, approvals, disabled servers); settings layers (user, project, project-local,
+//! managed) for plugin enablement, MCP approvals and allow/deny rules;
+//! `installed_plugins.json` (the live install path); `.mcp.json` from the working directory
+//! up to the project root; and the managed policy files.
 //!
-//! Semantics taken from Claude Code's public documentation and NOT confirmed against the
-//! running product are listed in the README ("Unsupported or uncertain semantics").
+//! The project entry for the scanned directory is `projects[cwd]`, else `projects[project
+//! root]` (exact keys, compared case-insensitively). Local-scope servers of any other entry
+//! are inventory only. Semantics taken from Claude Code's public documentation and NOT
+//! confirmed against the running product are listed in the README.
 
 use super::{add_servers, excluded, read_json, skipped, unknown};
 use crate::model::*;
 use crate::paths::{Context, is_under, norm};
-use crate::public::public_name;
 use crate::safefs::{self, Kind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -40,7 +42,7 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 
 impl Settings {
     /// Later layers override `enabledPlugins` and `enableAllProjectMcpServers`; list rules accumulate.
-    fn absorb(&mut self, s: &Value, file: &Path, scan: &mut AgentScan) {
+    fn absorb(&mut self, s: &Value, scan: &mut AgentScan) {
         if let Some(m) = s.get("enabledPlugins") {
             match m.as_object() {
                 Some(m) => {
@@ -52,10 +54,7 @@ impl Settings {
                 None => unknown(
                     scan,
                     "malformed-config",
-                    format!(
-                        "{}: `enabledPlugins` is not an object",
-                        crate::public::public_path(&file.display().to_string())
-                    ),
+                    "`enabledPlugins` in a settings layer is not an object",
                 ),
             }
         }
@@ -98,90 +97,109 @@ fn glob(pattern: &str, text: &str) -> bool {
 
 fn rule_matches(rule: &Value, s: &Server) -> bool {
     if let Some(n) = rule.get("serverName").and_then(|v| v.as_str()) {
-        return s.raw.name == n;
+        return s.name == n;
     }
     if let Some(cmd) = rule.get("serverCommand").and_then(|v| v.as_array()) {
         let want: Vec<&str> = cmd.iter().filter_map(|x| x.as_str()).collect();
         let have: Vec<&str> = s
-            .raw
             .command
             .iter()
             .map(|c| c.as_str())
-            .chain(s.raw.args.iter().map(|a| a.as_str()))
+            .chain(s.args.iter().map(|a| a.as_str()))
             .collect();
         return !want.is_empty() && want == have;
     }
     if let Some(u) = rule.get("serverUrl").and_then(|v| v.as_str()) {
-        return s.raw.url.as_deref().is_some_and(|x| glob(u, x));
+        return s.url.as_deref().is_some_and(|x| glob(u, x));
     }
     false
 }
 
+/// `projects[cwd]`, else `projects[project root]`.
+fn project_entry<'a>(
+    projects: &'a serde_json::Map<String, Value>,
+    cwd: &Path,
+    root: &Path,
+) -> Option<(&'a String, &'a Value)> {
+    [cwd, root].iter().find_map(|d| {
+        let want = norm(&d.display().to_string());
+        projects.iter().find(|(k, _)| norm(k) == want)
+    })
+}
+
 pub fn discover(ctx: &Context) -> AgentScan {
     let mut scan = AgentScan::new(Agent::Claude);
-    let state = read_json(&ctx.claude_json, &mut scan);
+    let state = read_json(&ctx.claude_json, SourceKind::ClaudeState, &mut scan);
     scan.present =
         state.is_some() || safefs::is_dir(&ctx.claude_dir) || scan.sources.iter().any(|s| s.found);
     let root = ctx.project_root();
-    let cwd = ctx.cwd.display().to_string();
 
     // Settings layers, lowest to highest precedence.
     let mut st = Settings::default();
     let mut layers = vec![
-        ctx.claude_dir.join("settings.json"),
-        root.join(".claude").join("settings.json"),
-        root.join(".claude").join("settings.local.json"),
+        (
+            ctx.claude_dir.join("settings.json"),
+            SourceKind::ClaudeUserSettings,
+        ),
+        (
+            root.join(".claude").join("settings.json"),
+            SourceKind::ClaudeProjectSettings,
+        ),
+        (
+            root.join(".claude").join("settings.local.json"),
+            SourceKind::ClaudeLocalSettings,
+        ),
     ];
     let managed_dir = ctx.program_files.as_ref().map(|p| p.join("ClaudeCode"));
     if let Some(d) = &managed_dir {
-        layers.push(d.join("managed-settings.json"));
+        layers.push((
+            d.join("managed-settings.json"),
+            SourceKind::ClaudeManagedSettings,
+        ));
     }
-    for f in &layers {
-        if let Some(v) = read_json(f, &mut scan) {
-            st.absorb(&v, f, &mut scan);
+    for (f, kind) in &layers {
+        if let Some(v) = read_json(f, *kind, &mut scan) {
+            st.absorb(&v, &mut scan);
         }
     }
 
     let mut servers: Vec<Server> = vec![];
-    let user_scope = Scope {
-        kind: ScopeKind::User,
-        path: None,
-    };
+    let mut trusted = false;
+    let mut disabled_here: Vec<String> = vec![];
 
     if let Some(state) = &state {
         add_servers(
             &mut servers,
             &mut scan,
             &json!({ "mcpServers": state.get("mcpServers").cloned().unwrap_or(Value::Null) }),
-            &user_scope,
-            &ctx.claude_json,
+            &Scope {
+                kind: ScopeKind::User,
+                path: None,
+            },
+            SourceKind::ClaudeState,
             true,
         );
         match state.get("projects") {
             Some(Value::Object(projects)) => {
+                let here = project_entry(projects, &ctx.cwd, &root).map(|(k, _)| k.clone());
                 for (key, p) in projects {
-                    let scope = Scope {
-                        kind: ScopeKind::Local,
-                        path: Some(key.clone()),
-                    };
-                    let before = servers.len();
+                    let applies = here.as_deref() == Some(key.as_str());
                     add_servers(
                         &mut servers,
                         &mut scan,
                         &json!({ "mcpServers": p.get("mcpServers").cloned().unwrap_or(Value::Null) }),
-                        &scope,
-                        &ctx.claude_json,
-                        is_under(&cwd, key),
+                        &Scope {
+                            kind: ScopeKind::Local,
+                            path: Some(key.clone()),
+                        },
+                        SourceKind::ClaudeState,
+                        applies,
                     );
-                    let off = strings(p.get("disabledMcpServers"));
-                    for s in &mut servers[before..] {
-                        if off.contains(&s.raw.name) {
-                            s.state = State::Excluded;
-                            s.state_reason = Some("disabled for this project".into());
-                        }
-                    }
-                    if norm(key) == norm(&root.display().to_string()) {
-                        st.absorb(p, &ctx.claude_json, &mut scan);
+                    if applies {
+                        trusted =
+                            p.get("hasTrustDialogAccepted").and_then(|v| v.as_bool()) == Some(true);
+                        disabled_here = strings(p.get("disabledMcpServers"));
+                        st.absorb(p, &mut scan);
                     }
                 }
             }
@@ -189,32 +207,43 @@ pub fn discover(ctx: &Context) -> AgentScan {
             Some(_) => unknown(
                 &mut scan,
                 "malformed-config",
-                "`projects` in the global state file is not an object".into(),
+                "`projects` in the global state file is not an object",
             ),
         }
     }
 
-    // Project `.mcp.json`: working directory up to the project root.
+    // Project `.mcp.json`: working directory up to the project root (nearest first).
     let mut dir = Some(ctx.cwd.as_path());
     while let Some(d) = dir {
         let f = d.join(".mcp.json");
-        if let Some(v) = read_json(&f, &mut scan) {
-            let scope = Scope {
-                kind: ScopeKind::Project,
-                path: Some(d.display().to_string()),
-            };
+        if let Some(v) = read_json(&f, SourceKind::ProjectMcpJson, &mut scan) {
             let before = servers.len();
-            add_servers(&mut servers, &mut scan, &v, &scope, &f, true);
+            add_servers(
+                &mut servers,
+                &mut scan,
+                &v,
+                &Scope {
+                    kind: ScopeKind::Project,
+                    path: Some(d.display().to_string()),
+                },
+                SourceKind::ProjectMcpJson,
+                true,
+            );
             for s in &mut servers[before..] {
-                if st.rejected.contains(&s.raw.name) {
+                if s.state != State::Active {
+                    continue;
+                }
+                if st.rejected.contains(&s.name) {
                     s.state = State::Excluded;
-                    s.state_reason = Some("rejected in project approval list".into());
-                } else if !(st.enable_all || st.approved.contains(&s.raw.name))
-                    && s.state == State::Active
-                {
+                    s.state_reason = Some("rejected in the project approval list");
+                } else if !trusted {
                     s.state = State::Unknown;
-                    s.state_reason =
-                        Some("project .mcp.json server has no recorded approval".into());
+                    s.state_reason = Some(
+                        "workspace trust is not recorded for this directory; project servers are not loaded until it is accepted",
+                    );
+                } else if !(st.enable_all || st.approved.contains(&s.name)) {
+                    s.state = State::Unknown;
+                    s.state_reason = Some("project .mcp.json server has no recorded approval");
                 }
             }
         }
@@ -237,45 +266,68 @@ pub fn discover(ctx: &Context) -> AgentScan {
         .map(|d| d.join("managed-mcp.json"))
         .collect();
     for f in candidates {
-        if let Some(v) = read_json(&f, &mut scan) {
-            let scope = Scope {
-                kind: ScopeKind::Managed,
-                path: None,
-            };
-            add_servers(&mut servers, &mut scan, &v, &scope, &f, true);
+        if let Some(v) = read_json(&f, SourceKind::ClaudeManagedMcp, &mut scan) {
+            add_servers(
+                &mut servers,
+                &mut scan,
+                &v,
+                &Scope {
+                    kind: ScopeKind::Managed,
+                    path: None,
+                },
+                SourceKind::ClaudeManagedMcp,
+                true,
+            );
             managed = true;
             break;
         }
     }
 
-    plugins(ctx, &st.enabled_plugins, &mut servers, &mut scan);
+    plugins(ctx, &root, &st.enabled_plugins, &mut servers, &mut scan);
 
-    // Policy. Deny wins; an allowlist (when any is present) must match; managed servers are exempt.
+    // Per-project disable list applies to every non-plugin definition of that name.
+    for s in servers.iter_mut().filter(|s| s.applies_here) {
+        if s.scope.kind != ScopeKind::Plugin
+            && s.state != State::Excluded
+            && disabled_here.contains(&s.name)
+        {
+            s.state = State::Excluded;
+            s.state_reason = Some("disabled for this project");
+        }
+    }
+
+    // Policy. The denylist has absolute precedence (managed servers included); an allowlist,
+    // when present, must match (managed servers are exempt); managed-mcp.json is exclusive.
     for s in &mut servers {
-        if s.scope.kind == ScopeKind::Managed || s.state == State::Excluded {
+        if s.state == State::Excluded {
             continue;
         }
         if st.denied.iter().any(|r| rule_matches(r, s)) {
             s.state = State::Excluded;
-            s.state_reason = Some("denied by deniedMcpServers".into());
+            s.state_reason = Some("denied by deniedMcpServers");
+        } else if s.scope.kind == ScopeKind::Managed {
+            continue;
         } else if st
             .allowed
             .as_ref()
             .is_some_and(|a| !a.iter().any(|r| rule_matches(r, s)))
         {
             s.state = State::Excluded;
-            s.state_reason = Some("not permitted by allowedMcpServers".into());
+            s.state_reason = Some("not permitted by allowedMcpServers");
         } else if managed {
             if s.scope.kind == ScopeKind::Plugin {
                 s.state = State::Unknown;
-                s.state_reason = Some("managed-mcp.json present; how plugin servers are treated under exclusive control is not documented".into());
+                s.state_reason = Some(
+                    "managed-mcp.json present; how plugin servers are treated under exclusive control is not documented",
+                );
             } else {
                 s.state = State::Excluded;
-                s.state_reason = Some("managed-mcp.json present: exclusive control".into());
+                s.state_reason = Some("managed-mcp.json present: exclusive control");
             }
         }
     }
     scan.servers = servers;
+    super::resolve(&mut scan);
     scan
 }
 
@@ -289,6 +341,7 @@ fn scope_rank(e: &Value) -> u8 {
 
 fn plugins(
     ctx: &Context,
+    root: &Path,
     enabled: &BTreeMap<String, bool>,
     servers: &mut Vec<Server>,
     scan: &mut AgentScan,
@@ -297,6 +350,7 @@ fn plugins(
         &ctx.claude_dir
             .join("plugins")
             .join("installed_plugins.json"),
+        SourceKind::InstalledPlugins,
         scan,
     ) else {
         return;
@@ -305,21 +359,18 @@ fn plugins(
         unknown(
             scan,
             "malformed-config",
-            "`plugins` in installed_plugins.json is not an object".into(),
+            "`plugins` in installed_plugins.json is not an object",
         );
         return;
     };
     let cwd = ctx.cwd.display().to_string();
-    let root = ctx.project_root().display().to_string();
+    let root = root.display().to_string();
     for (id, entries) in map {
         let Some(entries) = entries.as_array() else {
             unknown(
                 scan,
                 "malformed-config",
-                format!(
-                    "installed_plugins.json: entry for `{}` is not a list",
-                    public_name(id)
-                ),
+                "an installed_plugins.json entry is not a list",
             );
             continue;
         };
@@ -348,64 +399,45 @@ fn plugins(
             let live_name = Path::new(lp)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_lowercase());
-            let mut old: Vec<String> = entries
+            let old = entries
                 .into_iter()
                 .filter(|(n, p)| safefs::is_dir(p) && Some(n.to_lowercase()) != live_name)
-                .map(|(n, _)| n)
-                .collect();
-            if !old.is_empty() {
-                old.sort();
-                excluded(scan, id, obsolete_reason(&old));
+                .count();
+            if old > 0 {
+                excluded(
+                    scan,
+                    id,
+                    Msg::new("{} obsolete plugin cache version(s) not loaded").arg(old),
+                );
             }
         }
 
         if enabled.get(id) != Some(&true) {
-            excluded(
-                scan,
-                id,
-                "plugin disabled or not enabled in settings".into(),
-            );
+            excluded(scan, id, "plugin disabled or not enabled in settings");
             continue;
         }
         let Some(lp) = live_path else { continue };
         let dir = Path::new(&lp);
         match safefs::kind(dir) {
-            Err(_) => skipped(scan, dir),
+            Err(_) => skipped(scan),
             Ok(Kind::Dir) => servers.extend(super::plugin_servers(
                 id,
                 dir,
                 ".claude-plugin/plugin.json",
                 scan,
             )),
-            Ok(_) => scan.findings.push(
-                Finding::problem(
-                    Status::Verified,
-                    "plugin-install-missing",
-                    format!(
-                        "enabled plugin {} points at a missing install path",
-                        public_name(id)
-                    ),
-                )
-                .for_agent(Agent::Claude),
-            ),
+            Ok(_) => {
+                excluded(scan, id, "enabled plugin points at a missing install path");
+                scan.findings.push(
+                    Finding::problem(
+                        Status::Verified,
+                        "plugin-install-missing",
+                        "an enabled plugin points at a missing install path (see excluded items)",
+                    )
+                    .for_agent(Agent::Claude),
+                );
+            }
         }
-    }
-}
-
-fn obsolete_reason(old: &[String]) -> String {
-    let shown: Vec<String> = old.iter().map(|n| public_name(n)).collect();
-    if shown.len() <= 3 {
-        format!(
-            "obsolete plugin cache version(s) not loaded: {}",
-            shown.join(", ")
-        )
-    } else {
-        format!(
-            "{} obsolete plugin cache versions not loaded (e.g. {} … {})",
-            shown.len(),
-            shown[0],
-            shown[shown.len() - 1]
-        )
     }
 }
 

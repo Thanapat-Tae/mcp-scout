@@ -1,13 +1,10 @@
 //! Turns one raw server definition (JSON, or TOML converted to JSON) into a [`Server`].
 //!
-//! Public fields are allowlist-rendered (`public.rs`); raw launch data goes to `Server::raw`
-//! (never serialized). Env/header values are reduced to names + an in-memory digest.
+//! All values stay raw and internal; env/header values are reduced to key names (internal)
+//! plus an in-memory digest. Nothing here decides what is shown (`public.rs` does).
 
-use crate::model::{Agent, Raw, Scope, ScopeKind, Server, State, Transport};
-use crate::public::{
-    is_env_reference, is_secret_key, public_args, public_command, public_name, public_path,
-    public_url,
-};
+use crate::model::{Agent, CredentialSite, Role, Scope, Server, SourceKind, State, Transport};
+use crate::public::{is_env_reference, is_secret_key};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -34,13 +31,19 @@ fn values_of(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn sanitized(mut names: Vec<String>) -> Vec<String> {
+fn sorted(mut names: Vec<String>) -> Vec<String> {
     names.sort();
     names.dedup();
-    names.iter().map(|n| public_name(n)).collect()
+    names
 }
 
-pub fn parse_server(agent: Agent, name: &str, scope: Scope, source: &str, v: &Value) -> Server {
+pub fn parse_server(
+    agent: Agent,
+    name: &str,
+    scope: Scope,
+    source: SourceKind,
+    v: &Value,
+) -> Server {
     let command = v.get("command").and_then(|c| c.as_str()).map(String::from);
     let args: Vec<String> = v
         .get("args")
@@ -72,12 +75,11 @@ pub fn parse_server(agent: Agent, name: &str, scope: Scope, source: &str, v: &Va
         header_keys.push("Authorization".into());
     }
 
-    // Inline credentials: names only, never values.
-    let mut inline_credentials: Vec<String> = vec![];
-    for (field, tag) in [
-        ("env", "env"),
-        ("headers", "header"),
-        ("http_headers", "header"),
+    let mut inline_credentials: Vec<CredentialSite> = vec![];
+    for (field, site) in [
+        ("env", CredentialSite::Env),
+        ("headers", CredentialSite::Header),
+        ("http_headers", CredentialSite::Header),
     ] {
         if let Some(m) = v.get(field).and_then(|m| m.as_object()) {
             for (k, val) in m {
@@ -86,14 +88,13 @@ pub fn parse_server(agent: Agent, name: &str, scope: Scope, source: &str, v: &Va
                     && val.len() >= 8
                     && !is_env_reference(val)
                 {
-                    inline_credentials.push(format!("{tag}:{}", public_name(k)));
+                    inline_credentials.push(site);
                 }
             }
         }
     }
     inline_credentials.sort();
 
-    // In-memory digest of every value that is not shown, so drift can say "values differ".
     let mut hidden: Vec<String> = values_of(v.get("env"));
     hidden.extend(values_of(v.get("headers")));
     hidden.extend(values_of(v.get("http_headers")));
@@ -102,56 +103,37 @@ pub fn parse_server(agent: Agent, name: &str, scope: Scope, source: &str, v: &Va
     hidden.hash(&mut h);
 
     let disabled = v.get("enabled").and_then(|e| e.as_bool()) == Some(false);
-    let program = command.clone().unwrap_or_default();
-    let pub_scope = Scope {
-        kind: scope.kind,
-        path: scope.path.as_deref().map(|p| {
-            if scope.kind == ScopeKind::Plugin {
-                public_name(p)
-            } else {
-                public_path(p)
-            }
-        }),
-    };
     Server {
         agent,
-        name: public_name(name),
-        scope: pub_scope,
-        source: public_path(source),
+        name: name.to_string(),
+        scope,
+        source,
         transport,
         state: if disabled {
             State::Excluded
         } else {
             State::Active
         },
-        state_reason: disabled.then(|| "disabled in config (enabled = false)".to_string()),
+        state_reason: disabled.then_some("disabled in config (enabled = false)"),
         applies_here: true,
-        effective: false,
-        command: command.as_deref().map(public_command),
-        args: public_args(&program, &args),
-        url: url.as_deref().map(public_url),
-        env_keys: sanitized(env_keys),
-        header_keys: sanitized(header_keys),
+        role: Role::Effective,
+        command,
+        args,
+        url,
+        env_keys: sorted(env_keys),
+        header_keys: sorted(header_keys),
         inline_credentials,
         secret_digest: h.finish(),
-        raw: Raw {
-            name: name.to_string(),
-            command,
-            args,
-            url,
-            scope_path: scope.path,
-        },
         plugin_root: None,
     }
 }
 
 /// Reads `{"mcpServers": {...}}`, a bare `{name: {...}}` map, or a Codex `mcp_servers` table.
-/// `Err` describes a structural problem (reported as `unknown`, never silently ignored).
-pub fn servers_in(v: &Value) -> Result<Vec<(String, &Value)>, String> {
-    let (key, map) = match (v.get("mcpServers"), v.get("mcp_servers")) {
-        (Some(m), _) => ("mcpServers", m),
-        (None, Some(m)) => ("mcp_servers", m),
-        (None, None) => ("", v),
+/// `Err` is a structural problem (reported as `unknown`, never silently ignored).
+pub fn servers_in(v: &Value) -> Result<Vec<(String, &Value)>, &'static str> {
+    let map = match (v.get("mcpServers"), v.get("mcp_servers")) {
+        (Some(m), _) | (None, Some(m)) => m,
+        (None, None) => v,
     };
     match map {
         Value::Null => Ok(vec![]),
@@ -160,32 +142,37 @@ pub fn servers_in(v: &Value) -> Result<Vec<(String, &Value)>, String> {
             .filter(|(_, d)| d.is_object())
             .map(|(k, d)| (k.clone(), d))
             .collect()),
-        _ => Err(format!("`{key}` is not a table/object")),
+        _ => Err("the server table is not a table/object"),
     }
 }
 
-/// Structural problems inside one definition.
-pub fn def_issues(def: &Value) -> Vec<String> {
+/// Structural problems inside one definition (fixed texts).
+pub fn def_issues(def: &Value) -> Vec<&'static str> {
     let mut out = vec![];
     if let Some(a) = def.get("args")
         && !a
             .as_array()
             .is_some_and(|l| l.iter().all(|x| x.is_string()))
     {
-        out.push("`args` is not a list of strings".to_string());
+        out.push("`args` is not a list of strings");
     }
-    for k in ["command", "url"] {
-        if def.get(k).is_some_and(|x| !x.is_string()) {
-            out.push(format!("`{k}` is not a string"));
-        }
+    if def.get("command").is_some_and(|x| !x.is_string()) {
+        out.push("`command` is not a string");
+    }
+    if def.get("url").is_some_and(|x| !x.is_string()) {
+        out.push("`url` is not a string");
     }
     for k in ["env", "headers", "http_headers"] {
         if def.get(k).is_some_and(|x| !x.is_object()) {
-            out.push(format!("`{k}` is not a table/object"));
+            out.push(match k {
+                "env" => "`env` is not a table/object",
+                "headers" => "`headers` is not a table/object",
+                _ => "`http_headers` is not a table/object",
+            });
         }
     }
     if def.get("command").is_none() && def.get("url").is_none() && def.get("enabled").is_none() {
-        out.push("defines neither `command` nor `url`".to_string());
+        out.push("defines neither `command` nor `url`");
     }
     out
 }
@@ -193,6 +180,7 @@ pub fn def_issues(def: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ScopeKind;
     use serde_json::json;
 
     fn parse(v: Value) -> Server {
@@ -203,29 +191,22 @@ mod tests {
                 kind: ScopeKind::User,
                 path: None,
             },
-            "f",
+            SourceKind::Unspecified,
             &v,
         )
     }
 
     #[test]
-    fn serialized_server_contains_no_raw_values() {
+    fn credentials_are_reduced_to_sites() {
         let s = parse(
-            json!({"command":"node","args":["s.js","--api-key","K123","extra-secret-word"],
-            "env":{"GITHUB_TOKEN":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
-            "headers":{"Authorization":"Bearer abc"},"url":"https://u:p@h.example.com/a?token=zzz#f"}),
+            json!({"command":"node","env":{"GITHUB_TOKEN":"ghp_abcdefghijklmnopqrstuvwxyz0123456789","LOG":"debug"},
+            "headers":{"Authorization":"Bearer abcdefgh123"}}),
         );
-        let out = serde_json::to_string(&s).unwrap();
-        for leak in ["ghp_", "K123", "extra-secret-word", "Bearer", "zzz", "u:p"] {
-            assert!(!out.contains(leak), "{leak} in {out}");
-        }
-        assert_eq!(s.env_keys, vec!["GITHUB_TOKEN"]);
-        assert_eq!(s.header_keys, vec!["Authorization"]);
         assert_eq!(
-            s.raw.args.len(),
-            4,
-            "raw data kept internally for comparison"
+            s.inline_credentials,
+            vec![CredentialSite::Env, CredentialSite::Header]
         );
+        assert_eq!(s.env_keys, vec!["GITHUB_TOKEN", "LOG"]);
     }
 
     #[test]

@@ -166,8 +166,16 @@ fn effective_config_excludes_obsolete_caches_and_disabled_plugins() {
         "denied server active"
     );
     let excl = v["excluded"].to_string();
-    assert!(excl.contains("obsolete plugin cache") && excl.contains("1.0.0"));
-    assert!(excl.contains("off@mk"));
+    // Version names are configuration-derived and no longer shown; the count is.
+    assert!(
+        excl.contains("1 obsolete plugin cache version(s)"),
+        "{excl}"
+    );
+    // Plugin ids embed marketplace names and are shown as opaque ids.
+    assert!(
+        !excl.contains("off@mk") && excl.contains("plugin-"),
+        "{excl}"
+    );
     // Codex has the same plugin disabled.
     assert!(excl.contains("plugin disabled"));
     // disabled-in-config Codex server is listed but not active
@@ -197,9 +205,12 @@ fn credentials_and_account_metadata_never_reach_any_output() {
             assert!(!all.contains(s), "{args:?} leaked {s}");
         }
     }
-    // names of the secret-bearing keys are still visible
+    // The diagnosis still says that environment variables are configured (count only:
+    // variable names are configuration-derived and are not shown).
     let o = run(&f, &["diagnose", "alpha"]);
-    assert!(String::from_utf8_lossy(&o.stdout).contains("ALPHA_TOKEN"));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("env:     1 variable(s)"), "{out}");
+    assert!(!out.contains("ALPHA_TOKEN"), "{out}");
 }
 
 #[test]
@@ -220,7 +231,8 @@ fn fragile_paths_and_suspicious_scopes_are_reported() {
     let f = fixture();
     let v = scan_json(&f, &[]);
     let npx = has_finding(&v, "ephemeral-npx-cache", Some("ephemeral")).expect("npx cache");
-    assert_eq!(npx["status"], "verified");
+    // Heuristic path findings are warnings (second review, item 5).
+    assert_eq!(npx["status"], "warning");
     assert!(has_finding(&v, "suspicious-scope", Some("sysroot")).is_some());
     assert!(has_finding(&v, "orphaned-scope", Some("orphan")).is_some());
     assert!(has_finding(&v, "inline-credential", Some("alpha")).is_some());

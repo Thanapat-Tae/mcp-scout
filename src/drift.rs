@@ -1,9 +1,9 @@
 //! Duplicate / conflict analysis, within one agent (scope shadowing) and across agents.
 //!
-//! Only *effective* servers (active and in scope for the scanned directory) take part.
-//! Comparison uses the raw launch data held internally; every message is built from the
-//! allowlisted public rendering, so values that are not shown can still be reported as
-//! "different" without being revealed.
+//! Consumes the single resolution from `agents::resolve`: shadowing compares each effective
+//! definition with the ones it overrides; cross-agent comparison uses only effective, active
+//! definitions. Comparison uses raw launch data internally; messages are fixed templates that
+//! say *what kind* of thing differs, never the values.
 //!
 //! The same server configured in both agents is normal, so it is reported as Info.
 //! Only a materially different launch under the same name is a conflict.
@@ -35,7 +35,11 @@ const GENERIC: &[&str] = &[
     "npm",
     "java",
 ];
-const SUBCOMMANDS: &[&str] = &["dlx", "run", "tool", "exec", "x", "start"];
+pub const GENERIC_SUBCOMMANDS: &[&str] = &["dlx", "run", "tool", "exec", "x", "start"];
+
+pub fn is_generic(base: &str) -> bool {
+    GENERIC.contains(&base)
+}
 /// Flags whose value names the host agent; a different agent name there is by design.
 const AGENT_FLAGS: &[&str] = &["--context", "--agent", "--client", "--target"];
 const AGENT_NAMES: &[&str] = &[
@@ -89,7 +93,7 @@ pub fn signature(s: &Server) -> Sig {
             program: String::new(),
             base: String::new(),
             args: vec![],
-            url: s.raw.url.as_ref().map(|u| u.trim().to_string()),
+            url: s.url.as_ref().map(|u| u.trim().to_string()),
         },
         Transport::Stdio => {
             let (program, base, args) = match launch(s) {
@@ -134,7 +138,7 @@ pub fn identity(s: &Sig) -> Option<String> {
     let first = s
         .args
         .iter()
-        .find(|a| !a.starts_with('-') && !SUBCOMMANDS.contains(&a.as_str()))?;
+        .find(|a| !a.starts_with('-') && !GENERIC_SUBCOMMANDS.contains(&a.as_str()))?;
     Some(strip_version(first))
 }
 
@@ -142,30 +146,6 @@ pub fn strip_version(spec: &str) -> String {
     match spec.rfind('@') {
         Some(i) if i > 0 => spec[..i].to_string(),
         _ => spec.to_string(),
-    }
-}
-
-fn precedence(k: ScopeKind) -> u8 {
-    match k {
-        ScopeKind::Managed => 0,
-        ScopeKind::Local => 1,
-        ScopeKind::Project => 2,
-        ScopeKind::User => 3,
-        ScopeKind::Plugin => 4,
-    }
-}
-
-/// Public, allowlisted one-line description.
-fn describe(s: &Server) -> String {
-    match s.transport {
-        Transport::Http => format!("http {}", s.url.as_deref().unwrap_or("")),
-        Transport::Stdio => format!(
-            "{} {}",
-            s.command.as_deref().unwrap_or(""),
-            s.args.join(" ")
-        )
-        .trim()
-        .to_string(),
     }
 }
 
@@ -206,62 +186,84 @@ fn bare_vs_path(x: &Sig, y: &Sig) -> bool {
         && (x.program.contains('\\') != y.program.contains('\\'))
 }
 
-fn raw_launch(s: &Server) -> (Option<String>, Vec<String>, Vec<String>) {
-    (
-        s.raw.command.clone(),
-        s.raw.args.clone(),
-        s.header_keys.clone(),
-    )
+fn raw_launch(s: &Server) -> (Option<&String>, &Vec<String>, &Vec<String>) {
+    (s.command.as_ref(), &s.args, &s.header_keys)
 }
 
+/// Constrained description of how two launches differ (never their values).
+fn difference(x: &Sig, y: &Sig) -> &'static str {
+    if x.transport == Transport::Http {
+        "the URL differs"
+    } else if x.program != y.program {
+        "the program differs"
+    } else {
+        "the arguments differ"
+    }
+}
+
+pub fn transport_label(t: Transport) -> &'static str {
+    match t {
+        Transport::Http => "http",
+        Transport::Stdio => "stdio",
+    }
+}
+
+pub fn scope_label(k: ScopeKind) -> &'static str {
+    match k {
+        ScopeKind::Managed => "managed",
+        ScopeKind::Local => "local",
+        ScopeKind::Project => "project",
+        ScopeKind::User => "user",
+        ScopeKind::Plugin => "plugin",
+    }
+}
+
+/// Drift and shadowing analysis over the resolved configuration (`agents::resolve`).
 pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
     let mut out = vec![];
-    let live = |s: &&Server| s.effective;
 
-    // Same name defined in several scopes of one agent.
+    // Shadowing within one agent: the effective definition vs. the ones it overrides.
     for scan in scans {
-        let mut by_name: BTreeMap<&str, Vec<&Server>> = BTreeMap::new();
-        for s in scan.servers.iter().filter(live) {
-            by_name.entry(&s.raw.name).or_default().push(s);
-        }
-        for (_, mut group) in by_name {
-            // Plugin servers live in their own namespace and do not shadow.
-            group.retain(|s| s.scope.kind != ScopeKind::Plugin);
-            if group.len() < 2 {
+        for eff in scan
+            .effective()
+            .filter(|s| s.scope.kind != ScopeKind::Plugin)
+        {
+            let shadowed: Vec<&Server> = scan
+                .servers
+                .iter()
+                .filter(|s| {
+                    s.role == Role::Shadowed
+                        && s.state != State::Excluded
+                        && s.scope.kind != ScopeKind::Plugin
+                        && s.name == eff.name
+                })
+                .collect();
+            if shadowed.is_empty() {
                 continue;
             }
-            group.sort_by_key(|s| precedence(s.scope.kind));
-            let name = group[0].name.clone();
-            let sigs: Vec<Sig> = group.iter().map(|s| signature(s)).collect();
-            let scopes = group
-                .iter()
-                .map(|s| scope_label(s))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let same = sigs.windows(2).all(|w| w[0] == w[1]);
+            let sig = signature(eff);
+            let same = shadowed.iter().all(|s| signature(s) == sig);
             let f = if same {
                 Finding::info(
                     Status::Verified,
                     "duplicate-scope",
-                    format!("`{name}` is defined in {scopes} with identical launch settings"),
+                    Msg::new("defined in {} applicable scopes with identical launch settings")
+                        .arg(shadowed.len() + 1),
                 )
             } else {
                 Finding::problem(
                     Status::Verified,
                     "scope-conflict",
-                    format!(
-                        "`{name}` is defined in {scopes} with different settings; the narrowest scope ({}) takes precedence",
-                        scope_label(group[0])
-                    ),
+                    Msg::new("defined in {} applicable scopes with different launch settings; the {} definition takes precedence")
+                        .arg(shadowed.len() + 1)
+                        .arg(scope_label(eff.scope.kind)),
                 )
             };
-            let mut f = f.for_agent(scan.agent);
-            f.server = Some(name);
-            out.push(f);
+            out.push(f.for_server(eff));
         }
     }
 
-    // Cross-agent comparison.
+    // Cross-agent comparison of what is actually loaded.
     let (Some(a), Some(b)) = (
         scans.iter().find(|s| s.agent == Agent::Claude),
         scans.iter().find(|s| s.agent == Agent::Codex),
@@ -273,15 +275,9 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
         for s in scan
             .servers
             .iter()
-            .filter(live)
-            .filter(|s| s.scope.kind != ScopeKind::Plugin)
+            .filter(|s| s.is_live() && s.scope.kind != ScopeKind::Plugin)
         {
-            let k = s.raw.name.to_lowercase();
-            if m.get(&k)
-                .is_none_or(|cur| precedence(s.scope.kind) < precedence(cur.scope.kind))
-            {
-                m.insert(k, s.clone());
-            }
+            m.entry(s.name.to_lowercase()).or_insert_with(|| s.clone());
         }
         m
     };
@@ -289,87 +285,70 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
     for (key, sa) in &ma {
         let Some(sb) = mb.get(key) else { continue };
         let (x, y) = (signature(sa), signature(sb));
-        let name = &sa.name;
-        let shown = |s: &Server, t: &Server| (describe(s), describe(t));
-        let (da, db) = shown(sa, sb);
-        let mut f = if x == y {
+        let f = if x == y {
             if sa.env_keys != sb.env_keys {
                 Finding::problem(
                     Status::Verified,
                     "env-drift",
-                    format!(
-                        "`{name}`: same launch in both agents but different environment variable names (Claude: [{}], Codex: [{}])",
-                        sa.env_keys.join(","),
-                        sb.env_keys.join(",")
-                    ),
+                    Msg::new("same launch in both agents but different environment variable names ({} in Claude, {} in Codex; names not shown)")
+                        .arg(sa.env_keys.len())
+                        .arg(sb.env_keys.len()),
                 )
             } else if sa.secret_digest != sb.secret_digest {
                 Finding::info(
                     Status::Verified,
                     "credential-differs",
-                    format!(
-                        "`{name}`: same launch in both agents; env/credential values differ (values not shown). May be intentional"
-                    ),
+                    "same launch in both agents; env/credential values differ (values not shown). May be intentional",
                 )
             } else if raw_launch(sa) != raw_launch(sb) {
                 Finding::info(
                     Status::Verified,
                     "equivalent-duplicate",
-                    format!(
-                        "`{name}`: configured in both agents; spelled differently but launches the same thing"
-                    ),
+                    "configured in both agents; spelled differently but launches the same thing",
                 )
             } else {
                 Finding::info(
                     Status::Verified,
                     "intentional-duplicate",
-                    format!("`{name}`: identical in both agents (expected)"),
+                    "identical in both agents (expected)",
                 )
             }
         } else if bare_vs_path(&x, &y) {
             Finding::info(
                 Status::Warning,
                 "equivalent-duplicate",
-                format!(
-                    "`{name}`: one agent names the executable by directory, the other relies on PATH; they are the same only if PATH resolves to that file (Claude: {da} | Codex: {db})"
-                ),
+                "one agent names the executable by directory, the other relies on PATH; they are the same only if PATH resolves to that file",
             )
         } else if agent_neutral(&x) == agent_neutral(&y) {
             Finding::info(
                 Status::Verified,
                 "agent-specific-variant",
-                format!(
-                    "`{name}`: identical except for the agent name in a --context-style flag (Claude: {da} | Codex: {db}); expected"
-                ),
+                "identical except for the agent name in a --context-style flag; expected",
             )
         } else if x.transport != y.transport {
             Finding::problem(
                 Status::Verified,
                 "transport-conflict",
-                format!("`{name}`: {da} in Claude but {db} in Codex"),
+                Msg::new("uses {} in Claude but {} in Codex")
+                    .arg(transport_label(x.transport))
+                    .arg(transport_label(y.transport)),
             )
         } else if identity(&x).is_some() && identity(&x) == identity(&y) {
-            let hidden = if da == db {
-                " (the difference is in values that are not shown)"
-            } else {
-                ""
-            };
             Finding::problem(
                 Status::Verified,
                 "arg-drift",
-                format!(
-                    "`{name}`: same server, different arguments or version{hidden}. Claude: {da} | Codex: {db}"
-                ),
+                Msg::new("same server in both agents, but {} (values not shown)")
+                    .arg(difference(&x, &y)),
             )
         } else {
             Finding::problem(
                 Status::Verified,
                 "name-conflict",
-                format!("`{name}` names different servers. Claude: {da} | Codex: {db}"),
+                Msg::new("the name refers to different servers in Claude and Codex ({}; values not shown)")
+                    .arg(difference(&x, &y)),
             )
         };
-        f.server = Some(name.clone());
-        out.push(f);
+        out.push(f.for_server(sa));
     }
 
     // Same server under different names.
@@ -383,55 +362,46 @@ pub fn analyze(scans: &[&AgentScan]) -> Vec<Finding> {
         if let Some(nb) = ib.get(id)
             && na.to_lowercase() != nb.to_lowercase()
         {
-            out.push(Finding::info(
+            let mut f = Finding::info(
                 Status::Verified,
                 "alias",
-                format!("Claude `{na}` and Codex `{nb}` run the same server under different names"),
-            ));
+                "the same server is configured in Codex under a different name (see related)",
+            )
+            .for_name(Agent::Claude, na);
+            f.related = Some((Agent::Codex, nb.clone()));
+            out.push(f);
         }
     }
 
     // One-sided servers (informational; many are agent-specific by design).
-    for (label, only, other, agent, other_scan) in [
-        ("Claude", &ma, &mb, Agent::Claude, b),
-        ("Codex", &mb, &ma, Agent::Codex, a),
-    ] {
+    for (only, other, agent, other_scan) in
+        [(&ma, &mb, Agent::Claude, b), (&mb, &ma, Agent::Codex, a)]
+    {
         // Plugin-provided servers on the other side still count as "configured there".
         let other_names: Vec<String> = other_scan
             .servers
             .iter()
-            .filter(live)
-            .map(|s| s.raw.name.to_lowercase())
+            .filter(|s| s.is_live())
+            .map(|s| s.name.to_lowercase())
             .collect();
         let other_ids = ident(other);
-        let names: Vec<&str> = only
-            .iter()
-            .filter(|(k, s)| {
-                !other.contains_key(*k)
-                    && !other_names.contains(k)
-                    && !other_ids.contains_key(&identity(&signature(s)).unwrap_or_default())
-            })
-            .map(|(_, s)| s.name.as_str())
-            .collect();
-        if !names.is_empty() {
-            out.push(
-                Finding::info(
-                    Status::Verified,
-                    "agent-only",
-                    format!("only configured in {label}: {}", names.join(", ")),
-                )
-                .for_agent(agent),
-            );
+        for (k, s) in only {
+            if !other.contains_key(k)
+                && !other_names.contains(k)
+                && !other_ids.contains_key(&identity(&signature(s)).unwrap_or_default())
+            {
+                out.push(
+                    Finding::info(
+                        Status::Verified,
+                        "agent-only",
+                        Msg::new("only configured in {}").arg(agent),
+                    )
+                    .for_server(s),
+                );
+            }
         }
     }
     out
-}
-
-pub fn scope_label(s: &Server) -> String {
-    match (&s.scope.kind, &s.scope.path) {
-        (k, Some(p)) => format!("{}:{p}", format!("{k:?}").to_lowercase()),
-        (k, None) => format!("{k:?}").to_lowercase(),
-    }
 }
 
 #[cfg(test)]
@@ -441,13 +411,18 @@ mod tests {
     use serde_json::{Value, json};
 
     fn srv(agent: Agent, name: &str, kind: ScopeKind, v: Value) -> Server {
-        let mut s = parse_server(agent, name, Scope { kind, path: None }, "f", &v);
-        s.effective = true;
-        s
+        parse_server(
+            agent,
+            name,
+            Scope { kind, path: None },
+            SourceKind::Unspecified,
+            &v,
+        )
     }
     fn scan(agent: Agent, servers: Vec<Server>) -> AgentScan {
         let mut s = AgentScan::new(agent);
         s.servers = servers;
+        crate::agents::resolve(&mut s);
         s
     }
     fn run(c: Vec<Server>, x: Vec<Server>) -> Vec<Finding> {
@@ -460,7 +435,7 @@ mod tests {
         )
     }
     fn codes(f: &[Finding]) -> Vec<&str> {
-        f.iter().map(|x| x.code.as_str()).collect()
+        f.iter().map(|x| x.code).collect()
     }
 
     #[test]
@@ -524,7 +499,10 @@ mod tests {
             json!({"url":"https://h.example.com/mcp?api_key=BBB222"}),
         );
         assert_eq!(codes(&f), vec!["arg-drift"]);
-        assert!(!f[0].message.contains("AAA111") && f[0].message.contains("not shown"));
+        assert!(
+            !f[0].message.as_str().contains("AAA111")
+                && f[0].message.as_str().contains("not shown")
+        );
     }
 
     #[test]
@@ -557,7 +535,7 @@ mod tests {
             json!({"command":"x","env":{"K":"secretvalue-two"}}),
         );
         let hit = f.iter().find(|x| x.code == "credential-differs").unwrap();
-        assert!(!hit.message.contains("secretvalue"));
+        assert!(!hit.message.as_str().contains("secretvalue"));
     }
 
     #[test]
@@ -599,9 +577,14 @@ mod tests {
             )],
         );
         let alias = f.iter().find(|x| x.code == "alias").expect("alias");
-        assert!(!alias.message.contains("server-filesystem"));
-        let only = f.iter().find(|x| x.code == "agent-only").unwrap();
-        assert!(only.message.contains("only-c") && !only.message.contains("fs"));
+        assert!(!alias.message.as_str().contains("server-filesystem"));
+        assert_eq!(alias.related, Some((Agent::Codex, "files".to_string())));
+        let only: Vec<_> = f
+            .iter()
+            .filter(|x| x.code == "agent-only")
+            .map(|x| x.server.as_deref())
+            .collect();
+        assert_eq!(only, vec![Some("only-c")]);
     }
 
     #[test]
@@ -634,10 +617,8 @@ mod tests {
             json!({"command":"other"}),
         );
         dead.state = State::Excluded;
-        dead.effective = false;
         let mut elsewhere = srv(Agent::Claude, "g", ScopeKind::Local, json!({"command":"y"}));
         elsewhere.applies_here = false;
-        elsewhere.effective = false;
         let f = run(
             vec![
                 srv(Agent::Claude, "g", ScopeKind::User, json!({"command":"x"})),

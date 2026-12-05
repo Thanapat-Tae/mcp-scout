@@ -1,20 +1,25 @@
-//! The public reporting model: an allowlist, not a scrubber.
+//! The public reporting boundary. Everything that reaches stdout, stderr or JSON is one of the
+//! types below, and they hold only:
 //!
-//! Anything that reaches output (text or JSON) is rendered here. A token is shown only
-//! if it matches a short list of known-safe shapes; everything else becomes a
-//! placeholder. Unknown argument values, environment values, header values, URL
-//! userinfo/query values/fragments and raw process command lines are never shown.
-//! Raw values live only in `model::Raw` and are used for in-memory comparison.
+//! * closed vocabularies (enums, fixed `&'static str` texts, [`Msg`] templates);
+//! * numbers (counts, pids, sizes);
+//! * server labels: a configured server name is shown only if it is a short plain identifier
+//!   that does not look like a credential; otherwise it becomes an opaque id (`server-N`)
+//!   that `diagnose` accepts. Server names are the one configuration-derived string shown by
+//!   design, since they are how users refer to servers;
+//! * plugin labels: always opaque (`plugin-N`); plugin ids embed marketplace names.
+//!
+//! No command, argument, URL, path, environment/header key or value, process command line, or
+//! version/directory name from configuration or the process table is ever serialized.
+//! Commands are summarised as a known runtime name (closed list) plus a path *kind*; URLs as
+//! scheme + loopback; credentials as the kind of field holding them.
 
+use crate::model::*;
+use crate::procs::{McpTree, ResourceReport};
 use regex::Regex;
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
-
-pub const ARG: &str = "<arg>";
-pub const VALUE: &str = "<value>";
-pub const COMMAND: &str = "<command>";
-pub const NAME: &str = "<name>";
-pub const PATH: &str = "<path>";
-pub const NON_LOCAL: &str = "<non-local path>";
 
 fn re(s: &str) -> Regex {
     Regex::new(s).unwrap()
@@ -32,75 +37,7 @@ static TOKEN_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 static OPAQUE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9_-]{20,}$"));
-static FLAG: LazyLock<Regex> = LazyLock::new(|| re(r"^--[a-z][a-z0-9]*(-[a-z0-9]+)*$"));
-static SHORT_FLAG: LazyLock<Regex> = LazyLock::new(|| re(r"^-[A-Za-z]$"));
-static BARE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9._+-]{1,64}$"));
-static PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*((@|==)[A-Za-z0-9._^~<>=*-]+)?$")
-});
-static LOCAL_ABS: LazyLock<Regex> = LazyLock::new(|| re(r#"^[A-Za-z]:[\\/][^"<>|?*\r\n]{0,200}$"#));
-static REL_PATH: LazyLock<Regex> = LazyLock::new(|| re(r"^\.{1,2}[\\/][A-Za-z0-9._ \\/-]{1,200}$"));
-static SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^[A-Za-z0-9._\\/ :~@+-]{1,200}\.(js|mjs|cjs|ts|py|exe|cmd|bat|ps1|jar|dll|sh)$")
-});
-static TEMPLATE_CMD: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^(\$\{[A-Za-z0-9_]+\}|%[A-Za-z0-9_]+%)[\\/][A-Za-z0-9._ \\/-]{1,200}$"));
-static LABEL: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9._@:+ /\\()#,'-]{1,64}$"));
-static SEGMENT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9._~-]{1,32}$"));
-static HOST: LazyLock<Regex> = LazyLock::new(|| re(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]{1,253})$"));
-static QUERY_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9_.-]{1,32}$"));
-
-const SAFE_VALUE_FLAGS: &[&str] = &[
-    "--context",
-    "--transport",
-    "--mode",
-    "--log-level",
-    "--agent",
-    "--client",
-    "--port",
-];
-const BOOLEAN_FLAGS: &[&str] = &[
-    "--yes",
-    "--stdio",
-    "--mcp",
-    "--quiet",
-    "--silent",
-    "--verbose",
-    "--project-from-cwd",
-    "--help",
-    "--version",
-    "--read-only",
-    "--headless",
-    "--no-color",
-    "--no-warnings",
-    "--enable-source-maps",
-    "--no-open",
-    "--stdio-only",
-];
-const BOOLEAN_PREFIXES: &[&str] = &["--no-", "--enable-", "--disable-", "--experimental-"];
-const SUBCOMMANDS: &[&str] = &[
-    "start",
-    "serve",
-    "run",
-    "dlx",
-    "exec",
-    "x",
-    "tool",
-    "mcp",
-    "stdio",
-    "server",
-    "start-mcp-server",
-    "proxy",
-    "-y",
-    "-p",
-    "-q",
-    "-v",
-    "mcp-server",
-    "serve-mcp",
-];
-const LAUNCHERS: &[&str] = &[
-    "npx", "uvx", "bunx", "pnpm", "pipx", "uv", "npm", "yarn", "bun", "deno",
-];
+static LABEL: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9][A-Za-z0-9_.@:+-]{0,63}$"));
 
 pub fn is_secret_key(name: &str) -> bool {
     SECRET_KEY.is_match(name)
@@ -111,7 +48,7 @@ pub fn is_env_reference(v: &str) -> bool {
     v.starts_with("${") || v.starts_with('$') || (v.starts_with('%') && v.ends_with('%'))
 }
 
-/// Defense in depth on top of the allowlist: shapes that look like credentials.
+/// Shapes that look like credentials.
 pub fn looks_secret(s: &str) -> bool {
     TOKEN_SHAPE.is_match(s)
         || (OPAQUE.is_match(s)
@@ -119,351 +56,397 @@ pub fn looks_secret(s: &str) -> bool {
             && s.chars().any(|c| c.is_ascii_alphabetic()))
 }
 
-fn program_name(p: &str) -> String {
-    let b = p.rsplit(['\\', '/']).next().unwrap_or(p).to_lowercase();
-    for ext in [".exe", ".cmd", ".bat", ".ps1", ".com"] {
-        if let Some(s) = b.strip_suffix(ext) {
-            return s.to_string();
-        }
-    }
-    b
+/// A configured name may be shown as-is.
+pub fn is_safe_label(s: &str) -> bool {
+    LABEL.is_match(s) && !looks_secret(s)
 }
 
-/// Free-text labels (server names, env/header key names, plugin ids).
-pub fn public_name(s: &str) -> String {
-    if LABEL.is_match(s) && !looks_secret(s) {
-        s.to_string()
-    } else {
-        NAME.to_string()
-    }
+/// Raw server name / plugin id → public label. Names not shown get stable opaque ids,
+/// numbered in sorted raw order and never colliding with a shown name.
+#[derive(Default, Debug)]
+pub struct Labels {
+    servers: BTreeMap<String, String>,
+    plugins: BTreeMap<String, String>,
 }
 
-/// Paths shown in messages: local-looking drive paths only.
-pub fn public_path(s: &str) -> String {
-    let t = s.trim();
-    if t.starts_with(r"\\") || t.starts_with("//") {
-        return NON_LOCAL.to_string();
-    }
-    if (LOCAL_ABS.is_match(t) || REL_PATH.is_match(t)) && !looks_secret(t) && !t.contains("${") {
-        t.to_string()
-    } else {
-        PATH.to_string()
-    }
-}
-
-pub fn public_command(cmd: &str) -> String {
-    let c = cmd.trim();
-    if c.starts_with(r"\\") || c.starts_with("//") {
-        return NON_LOCAL.to_string();
-    }
-    if TEMPLATE_CMD.is_match(c) && !looks_secret(c) {
-        return c.to_string();
-    }
-    if (BARE.is_match(c) || LOCAL_ABS.is_match(c) || REL_PATH.is_match(c))
-        && !looks_secret(c)
-        && !c.contains("${")
-    {
-        return c.to_string();
-    }
-    COMMAND.to_string()
-}
-
-fn is_boolean_flag(f: &str) -> bool {
-    BOOLEAN_FLAGS.contains(&f) || BOOLEAN_PREFIXES.iter().any(|p| f.starts_with(p))
-}
-
-fn tokens(args: &[String]) -> Vec<String> {
-    let mut out = vec![];
-    let mut prev_shell = false;
-    for a in args {
-        if prev_shell && a.contains(char::is_whitespace) {
-            out.extend(split_command_line(a));
+fn assign<'a>(
+    raw: impl Iterator<Item = &'a str>,
+    prefix: &str,
+    show: fn(&str) -> bool,
+) -> BTreeMap<String, String> {
+    let mut all: Vec<&str> = raw.collect();
+    all.sort();
+    all.dedup();
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let shown: Vec<String> = all
+        .iter()
+        .filter(|n| show(n))
+        .map(|n| n.to_lowercase())
+        .collect();
+    let mut n = 0;
+    for name in all {
+        let label = if show(name) {
+            name.to_string()
         } else {
-            out.push(a.clone());
-        }
-        prev_shell = matches!(a.to_lowercase().as_str(), "/c" | "/k");
-    }
-    out
-}
-
-/// Renders arguments for display. `program` is the launched program (decides which
-/// positional token may be a package name).
-pub fn public_args(program: &str, args: &[String]) -> Vec<String> {
-    let launcher = LAUNCHERS.contains(&program_name(program).as_str());
-    let mut out = vec![];
-    let mut consume_value = false;
-    let mut package_slot = launcher;
-    for tok in tokens(args) {
-        if consume_value {
-            consume_value = false;
-            out.push(VALUE.to_string());
-            continue;
-        }
-        let low = tok.to_lowercase();
-        if matches!(low.as_str(), "/c" | "/k" | "/d" | "/s") || SUBCOMMANDS.contains(&low.as_str())
-        {
-            out.push(tok);
-            continue;
-        }
-        if tok.starts_with('-') {
-            if let Some((name, val)) = tok.split_once('=') {
-                out.push(
-                    if FLAG.is_match(name)
-                        && SAFE_VALUE_FLAGS.contains(&name)
-                        && !looks_secret(val)
-                        && BARE.is_match(val)
-                    {
-                        tok.clone()
-                    } else if FLAG.is_match(name) {
-                        format!("{name}={VALUE}")
-                    } else {
-                        ARG.to_string()
-                    },
-                );
-            } else if FLAG.is_match(&tok) {
-                consume_value = !is_boolean_flag(&tok);
-                out.push(tok);
-            } else if SHORT_FLAG.is_match(&tok) {
-                consume_value = true;
-                out.push(tok);
-            } else {
-                out.push(ARG.to_string());
-            }
-            continue;
-        }
-        if package_slot && PACKAGE.is_match(&tok) && tok.len() <= 100 && !looks_secret(&tok) {
-            package_slot = false;
-            out.push(tok);
-        } else if (SCRIPT.is_match(&tok) || LOCAL_ABS.is_match(&tok))
-            && !tok.starts_with(r"\\")
-            && !looks_secret(&tok)
-        {
-            out.push(tok);
-        } else {
-            out.push(ARG.to_string());
-        }
-    }
-    out
-}
-
-/// scheme://host[:port]/safe-path?key=<value>. Userinfo and fragment are dropped.
-pub fn public_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return "<url>".into();
-    };
-    if !matches!(
-        scheme.to_lowercase().as_str(),
-        "http" | "https" | "ws" | "wss"
-    ) {
-        return "<url>".into();
-    }
-    let rest = rest.split('#').next().unwrap_or("");
-    let (main, query) = match rest.split_once('?') {
-        Some((m, q)) => (m, Some(q)),
-        None => (rest, None),
-    };
-    let (authority, path) = match main.find('/') {
-        Some(i) => (&main[..i], &main[i..]),
-        None => (main, ""),
-    };
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = match hostport.rfind(':') {
-        Some(i)
-            if !hostport.ends_with(']')
-                && hostport[i + 1..].chars().all(|c| c.is_ascii_digit()) =>
-        {
-            (&hostport[..i], &hostport[i..])
-        }
-        _ => (hostport, ""),
-    };
-    let mut out = format!(
-        "{scheme}://{}{}",
-        if HOST.is_match(host) { host } else { "<host>" },
-        if port.len() <= 6 { port } else { "" }
-    );
-    for seg in path.split('/').skip(1).take(8) {
-        out.push('/');
-        out.push_str(
-            if seg.is_empty() || (SEGMENT.is_match(seg) && !looks_secret(seg)) {
-                seg
-            } else {
-                "<segment>"
-            },
-        );
-    }
-    if let Some(q) = query {
-        let keys: Vec<String> = q
-            .split('&')
-            .filter(|p| !p.is_empty())
-            .take(8)
-            .map(|p| {
-                let k = p.split('=').next().unwrap_or("");
-                format!(
-                    "{}={VALUE}",
-                    if QUERY_KEY.is_match(k) && !looks_secret(k) {
-                        k
-                    } else {
-                        "<param>"
-                    }
-                )
-            })
-            .collect();
-        if !keys.is_empty() {
-            out.push('?');
-            out.push_str(&keys.join("&"));
-        }
-    }
-    out
-}
-
-/// Splits a Windows-style command line into tokens, honouring double quotes.
-pub fn split_command_line(s: &str) -> Vec<String> {
-    let mut out = vec![];
-    let mut cur = String::new();
-    let mut in_q = false;
-    let mut any = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => {
-                in_q = !in_q;
-                any = true;
-            }
-            c if c.is_whitespace() && !in_q => {
-                if any || !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                    any = false;
+            loop {
+                n += 1;
+                let id = format!("{prefix}-{n}");
+                if !shown.contains(&id) {
+                    break id;
                 }
             }
-            c => cur.push(c),
-        }
-    }
-    if any || !cur.is_empty() {
-        out.push(cur);
+        };
+        out.insert(name.to_string(), label);
     }
     out
 }
 
-/// One-line, allowlisted rendering of a command + arguments.
-pub fn public_launch(program: &str, args: &[String]) -> String {
-    let mut parts = vec![public_command(program)];
-    parts.extend(public_args(program, args));
-    parts.join(" ")
+impl Labels {
+    pub fn build<'a>(
+        servers: impl Iterator<Item = &'a str>,
+        plugins: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        Labels {
+            servers: assign(servers, "server", is_safe_label),
+            plugins: assign(plugins, "plugin", |_| false),
+        }
+    }
+    pub fn server(&self, raw: &str) -> String {
+        self.servers.get(raw).cloned().unwrap_or_else(|| {
+            if is_safe_label(raw) {
+                raw.to_string()
+            } else {
+                "server-?".into()
+            }
+        })
+    }
+    pub fn plugin(&self, raw: &str) -> String {
+        self.plugins
+            .get(raw)
+            .cloned()
+            .unwrap_or_else(|| "plugin-?".into())
+    }
+    /// Raw names whose label equals `label` (case-insensitive).
+    pub fn lookup(&self, label: &str) -> Vec<&str> {
+        self.servers
+            .iter()
+            .filter(|(_, l)| l.eq_ignore_ascii_case(label))
+            .map(|(r, _)| r.as_str())
+            .collect()
+    }
+    pub fn all_server_labels(&self) -> impl Iterator<Item = &String> {
+        self.servers.values()
+    }
+}
+
+/// Runtimes and launchers whose name may be shown (closed vocabulary).
+const KNOWN_PROGRAMS: &[&str] = &[
+    "node",
+    "npx",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "bunx",
+    "deno",
+    "uv",
+    "uvx",
+    "pipx",
+    "python",
+    "python3",
+    "pythonw",
+    "py",
+    "cmd",
+    "pwsh",
+    "powershell",
+    "docker",
+    "podman",
+    "dotnet",
+    "java",
+];
+
+fn known_program(p: &str) -> Option<&'static str> {
+    let c = crate::checks::canonical_program(p);
+    KNOWN_PROGRAMS.iter().find(|k| **k == c).copied()
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgramKind {
+    /// Name resolved through PATH.
+    Bare,
+    Absolute,
+    Relative,
+    /// Starts with an environment-variable or plugin-root template.
+    Template,
+    /// UNC / device path.
+    Network,
+}
+
+fn program_kind(p: &str) -> ProgramKind {
+    let t = p.trim();
+    if t.starts_with(r"\\") || t.starts_with("//") {
+        ProgramKind::Network
+    } else if t.starts_with('%') || t.starts_with("${") || t.starts_with('$') {
+        ProgramKind::Template
+    } else if crate::paths::looks_absolute(t) {
+        ProgramKind::Absolute
+    } else if t.contains(['\\', '/']) {
+        ProgramKind::Relative
+    } else {
+        ProgramKind::Bare
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Launch {
+    /// Shown only for well-known runtimes/launchers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<&'static str>,
+    pub program_kind: ProgramKind,
+    pub arguments: usize,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Scheme {
+    Http,
+    Https,
+    Other,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Endpoint {
+    pub scheme: Scheme,
+    pub loopback: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PublicServer {
+    pub agent: Agent,
+    pub name: String,
+    pub scope: ScopeKind,
+    /// Label of the providing plugin (plugin scope).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    pub source: SourceKind,
+    pub role: Role,
+    pub transport: Transport,
+    pub state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<Endpoint>,
+    pub env_vars: usize,
+    pub headers: usize,
+    pub inline_credentials: Vec<CredentialSite>,
+}
+
+pub fn server(s: &Server, labels: &Labels) -> PublicServer {
+    PublicServer {
+        agent: s.agent,
+        name: labels.server(&s.name),
+        scope: s.scope.kind,
+        plugin: (s.scope.kind == ScopeKind::Plugin)
+            .then(|| s.scope.path.as_deref().map(|p| labels.plugin(p)))
+            .flatten(),
+        source: s.source,
+        role: s.role,
+        transport: s.transport,
+        state: s.state,
+        state_reason: s.state_reason,
+        launch: (s.transport == Transport::Stdio).then(|| Launch {
+            program: s.command.as_deref().and_then(known_program),
+            program_kind: s.command.as_deref().map_or(ProgramKind::Bare, program_kind),
+            arguments: s.args.len(),
+        }),
+        endpoint: s.url.as_deref().map(|u| {
+            let low = u.trim().to_ascii_lowercase();
+            Endpoint {
+                scheme: if low.starts_with("https://") {
+                    Scheme::Https
+                } else if low.starts_with("http://") {
+                    Scheme::Http
+                } else {
+                    Scheme::Other
+                },
+                loopback: crate::checks::is_loopback_url(u),
+            }
+        }),
+        env_vars: s.env_keys.len(),
+        headers: s.header_keys.len(),
+        inline_credentials: s.inline_credentials.clone(),
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PublicRef {
+    pub agent: Agent,
+    pub name: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PublicFinding {
+    pub status: Status,
+    pub severity: Severity,
+    pub code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub related: Option<PublicRef>,
+    pub message: Msg,
+}
+
+pub fn finding(f: &Finding, labels: &Labels) -> PublicFinding {
+    PublicFinding {
+        status: f.status,
+        severity: f.severity,
+        code: f.code,
+        agent: f.agent,
+        server: f.server.as_deref().map(|n| labels.server(n)),
+        related: f.related.as_ref().map(|(a, n)| PublicRef {
+            agent: *a,
+            name: labels.server(n),
+        }),
+        message: f.message.clone(),
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PublicExcluded {
+    pub agent: Agent,
+    pub item: String,
+    pub reason: Msg,
+}
+
+pub fn excluded(e: &ExcludedItem, labels: &Labels) -> PublicExcluded {
+    PublicExcluded {
+        agent: e.agent,
+        item: labels.plugin(&e.item),
+        reason: e.reason.clone(),
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PublicSource {
+    pub kind: SourceKind,
+    pub found: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PublicTree {
+    pub pid: u32,
+    /// Shown only for well-known runtimes/launchers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<&'static str>,
+    pub processes: usize,
+    pub rss_mb: f64,
+    pub cpu_percent: f32,
+    pub uptime_secs: u64,
+    pub confidence: Status,
+    pub servers: Vec<PublicRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Agent>,
+}
+
+pub fn tree(t: &McpTree, labels: &Labels) -> PublicTree {
+    PublicTree {
+        pid: t.pid,
+        program: known_program(&t.name),
+        processes: t.processes,
+        rss_mb: t.rss_mb,
+        cpu_percent: t.cpu_percent,
+        uptime_secs: t.uptime_secs,
+        confidence: t.confidence,
+        servers: t
+            .servers
+            .iter()
+            .map(|r| PublicRef {
+                agent: r.agent,
+                name: labels.server(&r.name),
+            })
+            .collect(),
+        owner: t.owner,
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PublicResources {
+    pub trees: Vec<PublicTree>,
+    pub total_rss_mb: f64,
+    pub findings: Vec<PublicFinding>,
+}
+
+pub fn resources(r: &ResourceReport, labels: &Labels) -> PublicResources {
+    PublicResources {
+        trees: r.trees.iter().map(|t| tree(t, labels)).collect(),
+        total_rss_mb: r.total_rss_mb,
+        findings: r.findings.iter().map(|f| finding(f, labels)).collect(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn s(v: &[&str]) -> Vec<String> {
-        v.iter().map(|x| x.to_string()).collect()
+    #[test]
+    fn labels_show_plain_names_and_hide_everything_else() {
+        let l = Labels::build(
+            [
+                "github",
+                "server-1",
+                "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                "has space",
+                "C:\\path\\x",
+            ]
+            .into_iter(),
+            ["p@m", "zz secret"].into_iter(),
+        );
+        assert_eq!(l.server("github"), "github");
+        assert_eq!(l.server("server-1"), "server-1");
+        let opaque: Vec<String> = [
+            "C:\\path\\x",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "has space",
+        ]
+        .iter()
+        .map(|n| l.server(n))
+        .collect();
+        assert_eq!(
+            opaque,
+            vec!["server-2", "server-3", "server-4"],
+            "skips shown server-1"
+        );
+        assert_eq!(
+            l.lookup("SERVER-3"),
+            vec!["ghp_abcdefghijklmnopqrstuvwxyz0123456789"]
+        );
+        assert_eq!(l.plugin("p@m"), "plugin-1");
+        assert_eq!(l.plugin("zz secret"), "plugin-2");
+        assert_eq!(l.plugin("unregistered"), "plugin-?");
     }
 
     #[test]
-    fn value_after_flag_is_hidden_even_when_it_starts_with_a_dash() {
+    fn program_summary_is_closed_vocabulary() {
         assert_eq!(
-            public_args("node", &s(&["srv.js", "--token", "-SYNTH", "--port", "80"])),
-            s(&["srv.js", "--token", VALUE, "--port", VALUE])
+            known_program(r"C:\Program Files\nodejs\node.exe"),
+            Some("node")
         );
+        assert_eq!(known_program(r"C:\secret\mytool.exe"), None);
+        assert_eq!(program_kind(r"\\h\s\x.exe"), ProgramKind::Network);
+        assert_eq!(program_kind("%X%\\a.exe"), ProgramKind::Template);
+        assert_eq!(program_kind(r".\a.exe"), ProgramKind::Relative);
+        assert_eq!(program_kind("npx"), ProgramKind::Bare);
     }
 
     #[test]
-    fn unknown_positionals_and_equals_values_are_hidden() {
-        assert_eq!(
-            public_args("node", &s(&["srv.js", "positional-secret", "--opt=abc"])),
-            s(&["srv.js", ARG, "--opt=<value>"])
-        );
-    }
-
-    #[test]
-    fn known_safe_shapes_survive() {
-        assert_eq!(
-            public_args(
-                "npx",
-                &s(&[
-                    "-y",
-                    "@scope/pkg@1.2.3",
-                    "--context=claude-code",
-                    "--project-from-cwd",
-                    "C:\\data"
-                ])
-            ),
-            s(&[
-                "-y",
-                "@scope/pkg@1.2.3",
-                "--context=claude-code",
-                "--project-from-cwd",
-                "C:\\data"
-            ])
-        );
-        assert_eq!(
-            public_args("serena", &s(&["start-mcp-server"])),
-            s(&["start-mcp-server"])
-        );
-    }
-
-    #[test]
-    fn only_the_package_slot_may_be_a_bare_word() {
-        assert_eq!(
-            public_args("npx", &s(&["-y", "pkg", "other-word"])),
-            s(&["-y", "pkg", ARG])
-        );
-        assert_eq!(public_args("node", &s(&["pkg"])), s(&[ARG]));
-    }
-
-    #[test]
-    fn cmd_c_inner_command_line_is_tokenised_and_filtered() {
-        let out = public_args(
-            "cmd",
-            &s(&["/c", "tool.exe --password \"hunter2 x\" --flag"]),
-        );
-        assert_eq!(out, s(&["/c", "tool.exe", "--password", VALUE, "--flag"]));
-    }
-
-    #[test]
-    fn credential_shaped_tokens_never_pass() {
-        assert_eq!(public_command("sk_live_ABCDEFGH12345"), COMMAND);
-        assert_eq!(
-            public_args("npx", &s(&["ghp_abcdefghijklmnopqrstuvwxyz0123456789"])),
-            s(&[ARG])
-        );
-        assert_eq!(public_name("sk-live-ABCDEFGH12345"), NAME);
-        assert_eq!(public_path("C:\\x\\sk-live-ABCDEFGH12345"), PATH);
-    }
-
-    #[test]
-    fn commands_templates_and_unc() {
-        assert_eq!(public_command("node"), "node");
-        assert_eq!(
-            public_command(r"C:\Program Files\nodejs\node.exe"),
-            r"C:\Program Files\nodejs\node.exe"
-        );
-        assert_eq!(public_command(r"%TOOLS%\bin\x.exe"), r"%TOOLS%\bin\x.exe");
-        assert_eq!(public_command("${A}literalsecret"), COMMAND);
-        assert_eq!(public_command(r"\\host\share\x.exe"), NON_LOCAL);
-    }
-
-    #[test]
-    fn urls_show_shape_only() {
-        assert_eq!(
-            public_url("https://user:pw@api.example.com:8443/mcp?api%5Fkey=S&ok=1#frag"),
-            "https://api.example.com:8443/mcp?<param>=<value>&ok=<value>"
-        );
-        assert_eq!(
-            public_url("https://mcp.example.com/sse"),
-            "https://mcp.example.com/sse"
-        );
-        assert!(
-            !public_url("https://h.example.com/Zk3jD9sLm2Qp7Xv1Nb8Rt4Yw6Hc0Fg5A/sse")
-                .contains("Zk3j")
-        );
-        assert_eq!(public_url("file:///etc/x"), "<url>");
-    }
-
-    #[test]
-    fn command_line_split() {
-        assert_eq!(
-            split_command_line(r#""C:\Program Files\nodejs\node.exe" srv.js --x "a b""#),
-            s(&[r"C:\Program Files\nodejs\node.exe", "srv.js", "--x", "a b"])
-        );
+    fn credential_shapes_are_recognised() {
+        assert!(looks_secret("sk_live_ABCDEFGH12345"));
+        assert!(looks_secret("x-ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(!looks_secret("server-filesystem"));
     }
 }
