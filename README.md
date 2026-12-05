@@ -4,7 +4,28 @@ Passive, read-only diagnostics for the MCP servers configured in **Claude Code**
 
 `mcp-scout` reads agent configuration files and the OS process table. It **never starts an MCP server, never probes one over the network, and never writes to any agent configuration.** Output separates what it *verified* from what it only *suspects* or *cannot know*.
 
-> Status: pre-release MVP (`0.1.0`, `publish = false`). Not yet independently reviewed.
+> Status: `0.1.0`, first private release. Passed independent review and acceptance (seven independent review rounds); 145 automated tests pass (unit, integration and per-finding regression tests) on native Windows, with `cargo fmt`, strict Clippy and `--locked` builds clean. Smoke-tested against a real Claude Code + Codex installation. Not published to crates.io (`publish = false`).
+
+## Install
+
+Windows x64 only.
+
+**From the release archive** (`mcp-scout-v0.1.0-windows-x64.zip`): verify it against `SHA256SUMS.txt`, extract `mcp-scout.exe` to a directory on your `PATH`.
+
+```powershell
+(Get-FileHash .\mcp-scout-v0.1.0-windows-x64.zip -Algorithm SHA256).Hash   # compare with SHA256SUMS.txt
+Expand-Archive .\mcp-scout-v0.1.0-windows-x64.zip -DestinationPath .
+Copy-Item .\mcp-scout-v0.1.0-windows-x64\mcp-scout.exe "$env:USERPROFILE\.cargo\bin\"   # or any directory on PATH
+mcp-scout --version
+```
+
+**From source** (Rust 1.95 or newer; the minimum is set by the `sysinfo` dependency):
+
+```powershell
+cargo install --path . --locked
+```
+
+The binary is not code-signed, so Windows SmartScreen may warn on first run of a downloaded copy.
 
 ## Commands
 
@@ -110,13 +131,28 @@ All filesystem access goes through `src/safefs.rs`, which refuses rather than fo
 
 A lint test (`tests/passive.rs`) fails if any other module uses the standard filesystem APIs. The lint is a guard, not proof; the guarantee is the single choke point.
 
+## Performance
+
+Measured on one Windows 11 development machine with a Claude Code and a Codex installation (about a dozen configured servers, a few dozen running MCP processes), release build, 10-40 runs after warm-up. Your numbers will vary with configuration size, plugin caches and antivirus.
+
+| | |
+| --- | --- |
+| Executable size | 3.0 MiB (3,181,056 bytes) |
+| Startup (`--version`) | median 39 ms, p95 41 ms |
+| `scan` | median 0.40 s, p95 0.46 s |
+| `diagnose` | median 1.2 s |
+| `resources` | median 1.2 s |
+| Peak working set | `--version` 7 MB, `scan` 12 MB, `resources` 23 MB |
+
+`diagnose` and `resources` take about a second because they read the process table twice, about 200 ms apart, to sample CPU. Peak memory is read by polling the process, so it is approximate and slightly low.
+
 ## Build and test
 
 ```powershell
-cargo build --release
+cargo build --release --locked
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
 ```
 
 `tests/passive.rs` fails the build if production code references process-spawning, network, or file-writing APIs, or touches the filesystem outside `safefs`. `tests/regression.rs` holds one test per finding of the first review (F1-F8); `tests/review2.rs` covers the second review (output channels, filesystem isolation, effective configuration, process matching, SemVer, heuristic severities) `tests/review3.rs` the third (CLI errors, opaque names, path normalisation, approvals, process evidence, SemVer validity) `tests/review4.rs` the fourth (case-, extension- and path-exact launch matching, unambiguous selectors) `tests/review5.rs` the fifth (no inferred or appended extensions, templates never verified) and `tests/review6.rs` the sixth (shell-mediated launches at most `warning`); the drive-root resolution is tested in `safefs`'s unit tests. Name-based assertions use `tests/common`, which runs the same scan through the library, checks that every public row is an opaque id and that rows and raw items line up one-to-one, and restores raw names; output channels are always tested through the binary. Integration tests use synthetic homes (`--home`/`--cwd`) and assert the fixture tree is byte-identical after every command.

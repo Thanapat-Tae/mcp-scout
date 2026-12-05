@@ -2,7 +2,7 @@
 name = "mcp-scout"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "Passive, read-only MCP diagnostics for Claude Code and OpenAI Codex"
 license = "MIT"
 repository = "https://github.com/Thanapat-Tae/mcp-scout"
