@@ -1,4 +1,8 @@
 //! End-to-end tests against synthetic Claude/Codex homes (Windows paths).
+//! Output channels are tested through the binary; assertions about *which* definition won
+//! use `common::view`, the same scan with raw names restored (public output is opaque).
+
+mod common;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -120,12 +124,15 @@ fn run(f: &Fixture, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// The scan `run(["scan", "--json", ..extra])` performs, with raw names.
 fn scan_json(f: &Fixture, extra: &[&str]) -> Value {
-    let mut a = vec!["scan", "--json"];
-    a.extend_from_slice(extra);
-    let o = run(f, &a);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    serde_json::from_slice(&o.stdout).unwrap()
+    use mcp_scout::model::Agent;
+    let which: &[Agent] = match extra {
+        [] => &[Agent::Claude, Agent::Codex],
+        ["--agent", "codex"] => &[Agent::Codex],
+        _ => panic!("unsupported test arguments {extra:?}"),
+    };
+    common::view_for(&f.home, &f.proj, &f._dir.path().join("pd"), None, which)
 }
 
 fn names(v: &Value, agent: &str) -> Vec<String> {
@@ -171,10 +178,14 @@ fn effective_config_excludes_obsolete_caches_and_disabled_plugins() {
         excl.contains("1 obsolete plugin cache version(s)"),
         "{excl}"
     );
-    // Plugin ids embed marketplace names and are shown as opaque ids.
+    assert!(excl.contains("off@mk"), "{excl}");
+    // Plugin ids embed marketplace names: the CLI shows them as opaque ids.
+    let cli = String::from_utf8_lossy(&run(&f, &["scan", "--json"]).stdout).to_string();
+    let cv: Value = serde_json::from_str(&cli).unwrap();
+    let cexcl = cv["excluded"].to_string();
     assert!(
-        !excl.contains("off@mk") && excl.contains("plugin-"),
-        "{excl}"
+        !cli.contains("off@mk") && cexcl.contains("plugin-"),
+        "{cexcl}"
     );
     // Codex has the same plugin disabled.
     assert!(excl.contains("plugin disabled"));
@@ -292,14 +303,30 @@ fn agent_filter_and_diagnose() {
         "no drift with a single agent"
     );
 
-    let o = run(&f, &["diagnose", "ALPHA", "--json"]);
+    // Selected by the exact configured name; reported under an opaque id.
+    let o = run(&f, &["diagnose", "alpha", "--json"]);
     assert!(o.status.success());
     let d: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(d["definitions"].as_array().unwrap().len(), 2);
+    let id = d["name"].as_str().unwrap().to_string();
+    assert!(id.starts_with("server-"), "{id}");
+    let o = run(&f, &["diagnose", &id, "--json"]);
+    let again: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        again["definitions"], d["definitions"],
+        "id selects the same server"
+    );
 
-    let o = run(&f, &["diagnose", "alph"]);
-    assert_eq!(o.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&o.stderr).contains("similar: alpha"));
+    // Names are exact and nothing is suggested (suggestions would disclose names).
+    for wrong in ["ALPHA", "alph"] {
+        let o = run(&f, &["diagnose", wrong]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(
+            !String::from_utf8_lossy(&o.stderr)
+                .to_lowercase()
+                .contains("alph")
+        );
+    }
 }
 
 fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {

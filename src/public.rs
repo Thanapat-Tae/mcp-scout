@@ -3,11 +3,9 @@
 //!
 //! * closed vocabularies (enums, fixed `&'static str` texts, [`Msg`] templates);
 //! * numbers (counts, pids, sizes);
-//! * server labels: a configured server name is shown only if it is a short plain identifier
-//!   that does not look like a credential; otherwise it becomes an opaque id (`server-N`)
-//!   that `diagnose` accepts. Server names are the one configuration-derived string shown by
-//!   design, since they are how users refer to servers;
-//! * plugin labels: always opaque (`plugin-N`); plugin ids embed marketplace names.
+//! * opaque labels: every server is `server-N` and every plugin `plugin-N`, numbered per scan
+//!   in sorted raw order. Any configured name can carry sensitive text, so none is shown;
+//!   `diagnose` accepts either the id or the exact configured name.
 //!
 //! No command, argument, URL, path, environment/header key or value, process command line, or
 //! version/directory name from configuration or the process table is ever serialized.
@@ -37,7 +35,6 @@ static TOKEN_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 static OPAQUE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9_-]{20,}$"));
-static LABEL: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9][A-Za-z0-9_.@:+-]{0,63}$"));
 
 pub fn is_secret_key(name: &str) -> bool {
     SECRET_KEY.is_match(name)
@@ -56,49 +53,21 @@ pub fn looks_secret(s: &str) -> bool {
             && s.chars().any(|c| c.is_ascii_alphabetic()))
 }
 
-/// A configured name may be shown as-is.
-pub fn is_safe_label(s: &str) -> bool {
-    LABEL.is_match(s) && !looks_secret(s)
-}
-
-/// Raw server name / plugin id → public label. Names not shown get stable opaque ids,
-/// numbered in sorted raw order and never colliding with a shown name.
+/// Raw server name / plugin id → opaque public id, numbered in sorted raw order.
 #[derive(Default, Debug)]
 pub struct Labels {
     servers: BTreeMap<String, String>,
     plugins: BTreeMap<String, String>,
 }
 
-fn assign<'a>(
-    raw: impl Iterator<Item = &'a str>,
-    prefix: &str,
-    show: fn(&str) -> bool,
-) -> BTreeMap<String, String> {
+fn assign<'a>(raw: impl Iterator<Item = &'a str>, prefix: &str) -> BTreeMap<String, String> {
     let mut all: Vec<&str> = raw.collect();
     all.sort();
     all.dedup();
-    let mut out: BTreeMap<String, String> = BTreeMap::new();
-    let shown: Vec<String> = all
-        .iter()
-        .filter(|n| show(n))
-        .map(|n| n.to_lowercase())
-        .collect();
-    let mut n = 0;
-    for name in all {
-        let label = if show(name) {
-            name.to_string()
-        } else {
-            loop {
-                n += 1;
-                let id = format!("{prefix}-{n}");
-                if !shown.contains(&id) {
-                    break id;
-                }
-            }
-        };
-        out.insert(name.to_string(), label);
-    }
-    out
+    all.into_iter()
+        .enumerate()
+        .map(|(i, name)| (name.to_string(), format!("{prefix}-{}", i + 1)))
+        .collect()
 }
 
 impl Labels {
@@ -107,18 +76,15 @@ impl Labels {
         plugins: impl Iterator<Item = &'a str>,
     ) -> Self {
         Labels {
-            servers: assign(servers, "server", is_safe_label),
-            plugins: assign(plugins, "plugin", |_| false),
+            servers: assign(servers, "server"),
+            plugins: assign(plugins, "plugin"),
         }
     }
     pub fn server(&self, raw: &str) -> String {
-        self.servers.get(raw).cloned().unwrap_or_else(|| {
-            if is_safe_label(raw) {
-                raw.to_string()
-            } else {
-                "server-?".into()
-            }
-        })
+        self.servers
+            .get(raw)
+            .cloned()
+            .unwrap_or_else(|| "server-?".into())
     }
     pub fn plugin(&self, raw: &str) -> String {
         self.plugins
@@ -126,16 +92,15 @@ impl Labels {
             .cloned()
             .unwrap_or_else(|| "plugin-?".into())
     }
-    /// Raw names whose label equals `label` (case-insensitive).
-    pub fn lookup(&self, label: &str) -> Vec<&str> {
-        self.servers
+    /// The raw name a selector denotes: an id (case-insensitive) or an exact configured name.
+    pub fn lookup(&self, selector: &str) -> Option<&str> {
+        let by_id = self
+            .servers
             .iter()
-            .filter(|(_, l)| l.eq_ignore_ascii_case(label))
+            .find(|(_, l)| l.eq_ignore_ascii_case(selector));
+        by_id
+            .or_else(|| self.servers.iter().find(|(r, _)| r.as_str() == selector))
             .map(|(r, _)| r.as_str())
-            .collect()
-    }
-    pub fn all_server_labels(&self) -> impl Iterator<Item = &String> {
-        self.servers.values()
     }
 }
 
@@ -394,37 +359,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn labels_show_plain_names_and_hide_everything_else() {
+    fn every_name_is_an_opaque_id() {
         let l = Labels::build(
-            [
-                "github",
-                "server-1",
-                "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-                "has space",
-                "C:\\path\\x",
-            ]
-            .into_iter(),
+            ["github", "server-1", "Foo", "foo", "demo:pw"].into_iter(),
             ["p@m", "zz secret"].into_iter(),
         );
-        assert_eq!(l.server("github"), "github");
-        assert_eq!(l.server("server-1"), "server-1");
-        let opaque: Vec<String> = [
-            "C:\\path\\x",
-            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-            "has space",
-        ]
-        .iter()
-        .map(|n| l.server(n))
-        .collect();
+        // Sorted raw order: Foo, demo:pw, foo, github, server-1.
+        let ids: Vec<String> = ["Foo", "demo:pw", "foo", "github", "server-1"]
+            .iter()
+            .map(|n| l.server(n))
+            .collect();
         assert_eq!(
-            opaque,
-            vec!["server-2", "server-3", "server-4"],
-            "skips shown server-1"
+            ids,
+            ["server-1", "server-2", "server-3", "server-4", "server-5"]
         );
-        assert_eq!(
-            l.lookup("SERVER-3"),
-            vec!["ghp_abcdefghijklmnopqrstuvwxyz0123456789"]
-        );
+        assert_eq!(l.server("unregistered"), "server-?");
+        // Ids win over a configured name that looks like an id; names match exactly.
+        assert_eq!(l.lookup("SERVER-1"), Some("Foo"));
+        assert_eq!(l.lookup("foo"), Some("foo"));
+        assert_eq!(l.lookup("FOO"), None);
         assert_eq!(l.plugin("p@m"), "plugin-1");
         assert_eq!(l.plugin("zz secret"), "plugin-2");
         assert_eq!(l.plugin("unregistered"), "plugin-?");

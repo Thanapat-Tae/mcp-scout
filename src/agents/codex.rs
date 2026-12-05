@@ -74,66 +74,11 @@ fn merged_table(
     out
 }
 
-// ---------- SemVer 2.0.0 precedence ----------
+// ---------- version selection ----------
 
-#[derive(Debug, PartialEq, Eq)]
-struct SemVer<'a> {
-    core: [u64; 3],
-    pre: Vec<&'a str>,
-}
-
-fn numeric(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_semver(s: &str) -> Option<SemVer<'_>> {
-    let s = s
-        .split_once('+')
-        .map_or(s, |(v, build)| if build.is_empty() { "" } else { v });
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (s, None),
-    };
-    let nums: Vec<u64> = core.split('.').map(numeric).collect::<Option<_>>()?;
-    let core: [u64; 3] = nums.try_into().ok()?;
-    let pre: Vec<&str> = match pre {
-        None => vec![],
-        Some(p) => p.split('.').collect(),
-    };
-    let valid = |id: &&str| {
-        !id.is_empty()
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && (!id.bytes().all(|b| b.is_ascii_digit()) || numeric(id).is_some())
-    };
-    pre.iter().all(valid).then_some(SemVer { core, pre })
-}
-
-fn semver_cmp(a: &SemVer, b: &SemVer) -> Ordering {
-    a.core
-        .cmp(&b.core)
-        .then_with(|| match (a.pre.is_empty(), b.pre.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => {
-                for (x, y) in a.pre.iter().zip(&b.pre) {
-                    let o = match (numeric(x), numeric(y)) {
-                        (Some(m), Some(n)) => m.cmp(&n),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => x.cmp(y),
-                    };
-                    if o != Ordering::Equal {
-                        return o;
-                    }
-                }
-                a.pre.len().cmp(&b.pre.len())
-            }
-        })
+/// SemVer 2.0.0 parsing and precedence come from the `semver` crate.
+fn parse_semver(s: &str) -> Option<semver::Version> {
+    semver::Version::parse(s).ok()
 }
 
 /// Returns (index of the active version, whether the choice is a guess). `local` wins; then the
@@ -143,9 +88,9 @@ fn select_version(names: &[String]) -> (usize, bool) {
     if let Some(i) = names.iter().position(|n| n == "local") {
         return (i, false);
     }
-    let parsed: Vec<Option<SemVer>> = names.iter().map(|n| parse_semver(n)).collect();
+    let parsed: Vec<Option<semver::Version>> = names.iter().map(|n| parse_semver(n)).collect();
     let cmp = |i: usize, j: usize| match (&parsed[i], &parsed[j]) {
-        (Some(x), Some(y)) => semver_cmp(x, y),
+        (Some(x), Some(y)) => x.cmp_precedence(y),
         (Some(_), None) => Ordering::Greater,
         (None, Some(_)) => Ordering::Less,
         (None, None) => names[i].cmp(&names[j]),
@@ -352,6 +297,11 @@ mod tests {
             select_version(&n(&["1.0.0+a", "1.0.0+b"])).1,
             "build-only tie"
         );
+        // Invalid build metadata is not SemVer: never selected, and the choice is a guess.
+        assert_eq!(
+            select_version(&n(&["1.0.0", "1.0.0-rc.1", "99.0.0+!"])),
+            (0, true)
+        );
     }
 
     #[test]
@@ -372,7 +322,7 @@ mod tests {
         ];
         for w in chain.windows(2) {
             let (a, b) = (parse_semver(w[0]).unwrap(), parse_semver(w[1]).unwrap());
-            assert_eq!(semver_cmp(&a, &b), Ordering::Less, "{} < {}", w[0], w[1]);
+            assert_eq!(a.cmp_precedence(&b), Ordering::Less, "{} < {}", w[0], w[1]);
         }
         for bad in [
             "1.0",
@@ -382,14 +332,14 @@ mod tests {
             "v1.0.0",
             "1.0.0-a..b",
             "1.0.0+",
+            "99.0.0+!",
         ] {
             assert!(parse_semver(bad).is_none(), "{bad}");
         }
         assert_eq!(
-            semver_cmp(
-                &parse_semver("1.0.0+x").unwrap(),
-                &parse_semver("1.0.0").unwrap()
-            ),
+            parse_semver("1.0.0+x")
+                .unwrap()
+                .cmp_precedence(&parse_semver("1.0.0").unwrap()),
             Ordering::Equal
         );
     }

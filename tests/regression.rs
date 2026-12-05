@@ -1,6 +1,10 @@
 //! Regression tests for the independent review of afd9682 (findings F1-F8).
+//! Output channels are tested through the binary; assertions about *which* definition won
+//! use `common::view`, the same scan with raw names restored (public output is opaque).
 //! Every test uses synthetic data only. Written first and run against the original
 //! implementation to confirm each defect, then kept to prove the fix.
+
+mod common;
 
 use mcp_scout::model::{Agent, Scope, ScopeKind, Server, SourceKind};
 use mcp_scout::parse::parse_server;
@@ -60,10 +64,10 @@ impl T {
         }
         c.output().unwrap()
     }
+    /// The scan `cmd(cwd, ["scan", "--json"])` performs, with raw names.
     fn scan_in(&self, cwd: &Path) -> Value {
-        let o = self.cmd(cwd, &["scan", "--json"], &[]);
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        serde_json::from_slice(&o.stdout).unwrap()
+        let pf = self.dir.path().join("pf");
+        common::view(&self.home(), cwd, &self.dir.path().join("pd"), Some(&pf))
     }
     fn scan(&self) -> Value {
         self.scan_in(&self.proj())
@@ -160,7 +164,15 @@ fn f1_no_credential_reaches_scan_or_diagnose_output() {
             ));
         }
     }
-    assert!(outs[0].1.contains("s_dash"), "scan must still list servers");
+    // Positive controls: scan lists every server (by id) and each diagnosis succeeded.
+    let ids = outs[0].1.matches("server-").count();
+    assert!(ids >= 7, "scan must still list servers: {}", outs[0].1);
+    assert!(
+        outs[2..]
+            .iter()
+            .all(|(_, o)| o.contains("diagnose") || o.contains("definitions")),
+        "a diagnosis failed"
+    );
     for (what, out) in &outs {
         for s in LEAKS {
             assert!(!out.contains(s), "{what} leaked {s}");
@@ -233,10 +245,8 @@ fn f1_process_command_lines_expose_no_argument_values() {
 #[test]
 fn f2_user_settings_approval_activates_project_mcp_json() {
     let t = T::new();
-    // Project servers also need the workspace to be trusted (second review, item 3).
-    t.claude_json(
-        json!({"projects":{t.proj().display().to_string():{"hasTrustDialogAccepted":true}}}),
-    );
+    // No workspace trust: an approval in user settings applies regardless (third review).
+    t.claude_json(json!({}));
     put(
         &t.proj().join(".mcp.json"),
         &json!({"mcpServers":{"pj":{"command":"node","args":["x.js"]}}}).to_string(),
@@ -371,9 +381,18 @@ fn f3_codex_home_and_claude_config_dir_are_honoured() {
         .env("ProgramFiles", t.dir.path().join("pf"))
         .output()
         .unwrap();
+    // Names are opaque in output; each home holds exactly one server.
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert!(active(&v, "codex", "cx"), "CODEX_HOME ignored");
-    assert!(active(&v, "claude", "cc"), "CLAUDE_CONFIG_DIR ignored");
+    let live = |agent: &str| {
+        v["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["agent"] == agent && s["state"] == "active")
+            .count()
+    };
+    assert_eq!(live("codex"), 1, "CODEX_HOME ignored: {v}");
+    assert_eq!(live("claude"), 1, "CLAUDE_CONFIG_DIR ignored: {v}");
 }
 
 // ---------- F4: plugins ----------

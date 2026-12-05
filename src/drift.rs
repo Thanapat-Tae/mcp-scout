@@ -35,7 +35,7 @@ const GENERIC: &[&str] = &[
     "npm",
     "java",
 ];
-pub const GENERIC_SUBCOMMANDS: &[&str] = &["dlx", "run", "tool", "exec", "x", "start"];
+const GENERIC_SUBCOMMANDS: &[&str] = &["dlx", "run", "tool", "exec", "x", "start"];
 
 pub fn is_generic(base: &str) -> bool {
     GENERIC.contains(&base)

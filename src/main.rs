@@ -1,9 +1,8 @@
-use anyhow::Result;
+use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use mcp_scout::checks::Env;
 use mcp_scout::model::Agent;
 use mcp_scout::paths::Context;
-use mcp_scout::public::is_safe_label;
 use mcp_scout::report;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -40,7 +39,7 @@ enum Cmd {
         #[arg(long)]
         agent: Option<AgentArg>,
     },
-    /// Explain one server (by the name or id shown by `scan`): definitions, findings, processes.
+    /// Explain one server (by the id shown by `scan`, or its exact configured name).
     Diagnose {
         server: String,
         #[arg(long)]
@@ -58,14 +57,39 @@ fn agents(a: Option<AgentArg>) -> Vec<Agent> {
     }
 }
 
-fn print_json(v: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
+/// Every error text is fixed: nothing from the command line, configuration or system is echoed.
+type Fail = &'static str;
+
+const PROC_ERROR: Fail = "the process table is unavailable";
+const USAGE_ERROR: Fail = "invalid command line; run `mcp-scout --help` for usage";
+
+fn print_json(v: &impl serde::Serialize) -> Result<(), Fail> {
+    let s = serde_json::to_string_pretty(v).map_err(|_| "could not render the report")?;
+    println!("{s}");
     Ok(())
 }
 
-fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
-    let ctx = Context::detect(cli.home, cli.cwd)?;
+fn run() -> Result<ExitCode, Fail> {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            // Help and version texts are static; parser errors quote the input, so they are
+            // replaced by a fixed message.
+            if matches!(
+                e.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                let _ = e.print();
+                return Ok(ExitCode::from(if e.use_stderr() { 2 } else { 0 }));
+            }
+            eprintln!("error: {USAGE_ERROR}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let ctx = Context::detect(cli.home, cli.cwd)
+        .map_err(|_| "cannot determine the home or working directory; pass --home and --cwd")?;
     let env = Env::from_process();
     match cli.cmd {
         Cmd::Scan { agent } => {
@@ -78,7 +102,7 @@ fn run() -> Result<ExitCode> {
         }
         Cmd::Diagnose { server, agent } => {
             let s = report::scan(&ctx, &env, &agents(agent));
-            let res = report::resources(&s)?;
+            let res = report::resources(&s).map_err(|_| PROC_ERROR)?;
             match report::diagnose(&s, &server, &res) {
                 Some(d) => {
                     if cli.json {
@@ -88,20 +112,8 @@ fn run() -> Result<ExitCode> {
                     }
                 }
                 None => {
-                    // Echo the requested name only if it is a plain identifier.
-                    let shown = if is_safe_label(&server) {
-                        format!("`{server}`")
-                    } else {
-                        "with that name".to_string()
-                    };
-                    let sim = report::similar_names(&s, &server);
                     eprintln!(
-                        "no server {shown} in the configuration{}",
-                        if sim.is_empty() {
-                            String::new()
-                        } else {
-                            format!("; similar: {}", sim.join(", "))
-                        }
+                        "error: no server with that id or name; run `mcp-scout scan` to list ids"
                     );
                     return Ok(ExitCode::from(2));
                 }
@@ -109,7 +121,7 @@ fn run() -> Result<ExitCode> {
         }
         Cmd::Resources => {
             let s = report::scan(&ctx, &env, &agents(None));
-            let res = report::public_resources(&s, &report::resources(&s)?);
+            let res = report::public_resources(&s, &report::resources(&s).map_err(|_| PROC_ERROR)?);
             if cli.json {
                 print_json(&res)?
             } else {
@@ -123,9 +135,8 @@ fn run() -> Result<ExitCode> {
 fn main() -> ExitCode {
     match run() {
         Ok(c) => c,
-        // Error texts come from this program (no configuration data reaches `anyhow` errors).
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {e}");
             ExitCode::from(1)
         }
     }

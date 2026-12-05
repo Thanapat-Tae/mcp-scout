@@ -31,12 +31,12 @@ impl Scan {
 }
 
 pub fn scan(ctx: &Context, env: &Env, which: &[Agent]) -> Scan {
-    let scans: Vec<AgentScan> = which
-        .iter()
-        .map(|a| match a {
-            Agent::Claude => agents::claude::discover(ctx),
-            Agent::Codex => agents::codex::discover(ctx),
-        })
+    // Both agents are always discovered so that ids do not depend on `--agent`.
+    let all = [agents::claude::discover(ctx), agents::codex::discover(ctx)];
+    let labels = labels_for(&all);
+    let scans: Vec<AgentScan> = all
+        .into_iter()
+        .filter(|s| which.contains(&s.agent))
         .collect();
     let mut findings: Vec<Finding> = vec![];
     for s in &scans {
@@ -60,9 +60,17 @@ pub fn scan(ctx: &Context, env: &Env, which: &[Agent]) -> Scan {
     findings.extend(analyze(&scans.iter().collect::<Vec<_>>()));
     findings.sort_by_key(|f| (f.severity, f.status));
 
+    Scan {
+        scans,
+        findings,
+        labels,
+    }
+}
+
+fn labels_for(scans: &[AgentScan]) -> Labels {
     let mut names: Vec<&str> = vec![];
     let mut plugins: Vec<&str> = vec![];
-    for s in &scans {
+    for s in scans {
         for srv in &s.servers {
             names.push(&srv.name);
             if srv.scope.kind == ScopeKind::Plugin
@@ -71,18 +79,10 @@ pub fn scan(ctx: &Context, env: &Env, which: &[Agent]) -> Scan {
                 plugins.push(p);
             }
         }
+        names.extend(s.findings.iter().filter_map(|f| f.server.as_deref()));
         plugins.extend(s.excluded.iter().map(|e| e.item.as_str()));
     }
-    for f in &findings {
-        names.extend(f.server.as_deref());
-        names.extend(f.related.as_ref().map(|r| r.1.as_str()));
-    }
-    let labels = Labels::build(names.into_iter(), plugins.into_iter());
-    Scan {
-        scans,
-        findings,
-        labels,
-    }
+    Labels::build(names.into_iter(), plugins.into_iter())
 }
 
 #[derive(Serialize, Debug)]
@@ -194,10 +194,10 @@ pub struct Diagnosis {
     pub processes: Vec<PublicTree>,
 }
 
-/// Looks a server up by its public label (case-insensitive); `None` = no such server.
-pub fn diagnose(scan: &Scan, label: &str, res: &ResourceReport) -> Option<Diagnosis> {
-    let raw = scan.labels.lookup(label);
-    let mine = |n: &str| raw.contains(&n);
+/// Looks a server up by its id or exact configured name; `None` = no such server.
+pub fn diagnose(scan: &Scan, selector: &str, res: &ResourceReport) -> Option<Diagnosis> {
+    let raw = scan.labels.lookup(selector)?;
+    let mine = |n: &str| n == raw;
     let defs: Vec<&Server> = scan.servers().filter(|s| mine(&s.name)).collect();
     if defs.is_empty() {
         return None;
@@ -227,22 +227,6 @@ pub fn diagnose(scan: &Scan, label: &str, res: &ResourceReport) -> Option<Diagno
             .map(|t| public::tree(t, l))
             .collect(),
     })
-}
-
-pub fn similar_names(scan: &Scan, label: &str) -> Vec<String> {
-    let n = label.to_lowercase();
-    let mut v: Vec<String> = scan
-        .labels
-        .all_server_labels()
-        .filter(|s| {
-            let s = s.to_lowercase();
-            !n.is_empty() && (s.contains(&n) || n.contains(&s))
-        })
-        .cloned()
-        .collect();
-    v.sort();
-    v.dedup();
-    v
 }
 
 pub fn resources(scan: &Scan) -> anyhow::Result<ResourceReport> {

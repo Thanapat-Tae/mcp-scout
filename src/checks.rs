@@ -54,11 +54,12 @@ pub fn canonical_program(p: &str) -> String {
 }
 
 pub fn launch(s: &Server) -> Option<Launch> {
-    let program = s.command.clone()?;
-    let mut l = Launch {
-        program,
-        args: s.args.clone(),
-    };
+    launch_parts(s.command.clone()?, s.args.clone())
+}
+
+/// `launch` for a raw program + arguments (a configuration or a process command line).
+pub fn launch_parts(program: String, args: Vec<String>) -> Option<Launch> {
+    let mut l = Launch { program, args };
     if canonical_program(&l.program) == "cmd" {
         let i = l
             .args
@@ -166,7 +167,8 @@ static FRAGILE: LazyLock<Vec<Fragile>> = LazyLock::new(|| {
         f(
             "ephemeral-npx-cache",
             Status::Warning,
-            r"(?i)[\\/]_npx[\\/][0-9a-f]{8,}",
+            // npm names these directories with 16 hex digits.
+            r"(?i)[\\/]_npx[\\/][0-9a-f]{16}([\\/]|$)",
             "hashed npx cache directory; npm may delete or rotate it",
         ),
         f(

@@ -15,12 +15,17 @@ use std::path::Path;
 
 /// `scan --json` for `home`/`cwd` (managed policy read from `pf`), with raw names.
 pub fn view(home: &Path, cwd: &Path, pd: &Path, pf: Option<&Path>) -> Value {
+    view_for(home, cwd, pd, pf, &[Agent::Claude, Agent::Codex])
+}
+
+/// `view` restricted to some agents (`scan --agent`).
+pub fn view_for(home: &Path, cwd: &Path, pd: &Path, pf: Option<&Path>, which: &[Agent]) -> Value {
     let mut ctx = Context::detect(Some(home.to_path_buf()), Some(cwd.to_path_buf())).unwrap();
     ctx.program_data = Some(pd.to_path_buf());
     if let Some(pf) = pf {
         ctx.program_files = Some(pf.to_path_buf());
     }
-    let s = report::scan(&ctx, &Env::from_process(), &[Agent::Claude, Agent::Codex]);
+    let s = report::scan(&ctx, &Env::from_process(), which);
     let mut v = serde_json::to_value(s.report()).unwrap();
     let all: Vec<_> = s.servers().collect();
     let eff: Vec<_> = all.iter().filter(|x| x.is_effective()).collect();

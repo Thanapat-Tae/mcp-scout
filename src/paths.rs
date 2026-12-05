@@ -30,7 +30,8 @@ impl Context {
                 .ok_or_else(|| anyhow::anyhow!("cannot determine home directory; pass --home"))?,
         };
         let cwd = match cwd {
-            Some(c) => c,
+            Some(c) if c.is_absolute() => c,
+            Some(c) => std::env::current_dir()?.join(c),
             None => std::env::current_dir()?,
         };
         let env_dir = |k: &str| {
@@ -47,17 +48,20 @@ impl Context {
             None => (home.join(".claude"), home.join(".claude.json")),
         };
         let codex_home = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+        // Every path is normalised once, here, by the same lexical rules `safefs` opens by,
+        // so trust checks, project-entry lookup, precedence and file access agree.
+        let n = |p: PathBuf| PathBuf::from(lexical(&p.display().to_string()));
         Ok(Context {
-            home,
-            cwd,
-            claude_dir,
-            claude_json,
-            codex_home,
-            program_data: std::env::var_os("ProgramData").map(PathBuf::from),
+            home: n(home),
+            cwd: n(cwd),
+            claude_dir: n(claude_dir),
+            claude_json: n(claude_json),
+            codex_home: n(codex_home),
+            program_data: std::env::var_os("ProgramData").map(|p| n(p.into())),
             // `ProgramW6432` is the 64-bit Program Files regardless of this process's bitness.
             program_files: std::env::var_os("ProgramW6432")
                 .or_else(|| std::env::var_os("ProgramFiles"))
-                .map(PathBuf::from),
+                .map(|p| n(p.into())),
         })
     }
 
@@ -76,9 +80,19 @@ impl Context {
     }
 }
 
-/// Canonical comparison form: backslashes, lowercase, no `\\?\`, no trailing slash.
+/// Lexical normal form of a drive path (`.`/`..` resolved; `\\?\`, duplicate and trailing
+/// separators removed; upper-case drive letter), exactly as `safefs` resolves it. Paths
+/// `safefs` refuses are returned unchanged: they are never opened.
+pub fn lexical(p: &str) -> String {
+    match crate::safefs::plan(p) {
+        Ok(pl) => format!("{}:\\{}", pl.drive, pl.components.join("\\")),
+        Err(_) => p.to_string(),
+    }
+}
+
+/// Canonical comparison form: the lexical form, lowercase, backslashes, no trailing slash.
 pub fn norm(p: &str) -> String {
-    let mut s = p.replace('/', "\\").to_lowercase();
+    let mut s = lexical(p).replace('/', "\\").to_lowercase();
     if let Some(r) = s.strip_prefix("\\\\?\\") {
         s = r.to_string();
     }
@@ -127,5 +141,8 @@ mod tests {
         assert!(!is_under("C:/Users/XY", "C:/Users/X"));
         assert!(is_drive_root("C:\\"));
         assert!(!is_drive_root("C:\\a"));
+        assert_eq!(norm(r"C:\w\trusted\..\untrusted\."), r"c:\w\untrusted");
+        assert_eq!(lexical(r"c:/a//b/../c/"), r"C:\a\c");
+        assert!(!is_under(r"C:\w\trusted\..\untrusted", r"C:\w\trusted"));
     }
 }

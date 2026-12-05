@@ -2,19 +2,22 @@
 //!
 //! Matching (raw data, internal only):
 //! * Candidates are the *effective* definitions from `agents::resolve` (one per name).
-//! * The owning agent (nearest `claude`/`codex` ancestor) is resolved first; when known, only
-//!   that agent's definitions are candidates.
-//! * A definition matches when its identity (package, script path or non-generic program)
-//!   appears as a whole token or whole path segments, **and** the arguments that follow it in
-//!   the configuration follow it in the process in the same order, with `--flag value` and
-//!   `--flag=value` treated as the same pair. Identity without the argument tail is a warning.
+//! * Parent links are trusted only when the parent started no later than the child (a reused
+//!   pid is newer than the children of its predecessor). The owning agent (nearest
+//!   `claude`/`codex` ancestor over trusted links) is resolved first; when known, only that
+//!   agent's definitions are candidates.
+//! * `verified` needs the exact launch: the same program (by name, or by full path when the
+//!   configuration gives one) and the same arguments in the same order (`--flag=value` equals
+//!   `--flag value`; `cmd /c` wrappers are unwrapped on both sides), started under the
+//!   server's own agent. Anything less (the server's package, script or program merely
+//!   appearing, or no agent ancestor) is a `warning`.
 //! * If the strongest evidence names more than one server, the attribution is `unknown`.
 //!
 //! Nothing raw is serialized: `public.rs` renders process trees from closed vocabulary,
 //! numbers and server labels only.
 
-use crate::checks::{canonical_program, launch};
-use crate::drift::{GENERIC_SUBCOMMANDS, identity, signature, strip_version};
+use crate::checks::{canonical_program, launch, launch_parts};
+use crate::drift::{identity, signature, strip_version};
 use crate::model::*;
 use crate::paths::{looks_absolute, norm};
 use regex::Regex;
@@ -109,8 +112,10 @@ struct Matcher {
     identity: String,
     /// The program itself is the identity (compare against argv[0]).
     program_identity: bool,
-    /// Configured arguments after the identity, normalised, `--flag=value` split in two.
-    tail: Vec<String>,
+    /// Configured program (after `cmd /c` unwrapping) and its normalised arguments,
+    /// `--flag=value` split in two.
+    program: String,
+    args: Vec<String>,
 }
 
 /// Substitutes the plugin-root template the agent would substitute at launch.
@@ -156,19 +161,11 @@ fn matcher(s: &Server) -> Option<Matcher> {
         return None;
     }
     let s = &with_plugin_root(s);
-    launch(s)?;
+    let l = launch(s)?;
     let sig = signature(s);
     let id = identity(&sig)?;
     let program_identity = !crate::drift::is_generic(&sig.base);
-    let tail_start = if program_identity {
-        0
-    } else {
-        sig.args
-            .iter()
-            .position(|a| !a.starts_with('-') && !GENERIC_SUBCOMMANDS.contains(&a.as_str()))?
-            + 1
-    };
-    let tail = split_pairs(sig.args[tail_start..].iter().map(|a| {
+    let args = split_pairs(l.args.iter().map(|a| {
         if a.contains("${") {
             ANY.to_string()
         } else {
@@ -183,7 +180,8 @@ fn matcher(s: &Server) -> Option<Matcher> {
         state: s.state,
         identity: norm_tok(&id),
         program_identity,
-        tail,
+        program: l.program,
+        args,
     })
 }
 
@@ -210,31 +208,49 @@ fn proc_tokens(p: &RawProc) -> Vec<String> {
     split_pairs(p.cmd.iter().map(|a| norm_tok(a)))
 }
 
-fn tail_follows(toks: &[String], at: usize, tail: &[String]) -> bool {
-    let rest = &toks[at + 1..];
-    rest.len() >= tail.len() && tail.iter().zip(rest).all(|(w, t)| w == ANY || w == t)
+fn same_program(configured: &str, running: &str) -> bool {
+    if looks_absolute(configured) {
+        strip_ext(&norm(configured)) == strip_ext(&norm(running))
+    } else {
+        canonical_program(configured) == canonical_program(running)
+    }
 }
 
-fn match_level(m: &Matcher, toks: &[String]) -> Option<Status> {
-    let mut best: Option<Status> = None;
-    for (i, t) in toks.iter().enumerate() {
-        let exact = if i == 0 && m.program_identity {
-            canonical_program(t) == m.identity || strip_ext(t) == m.identity
-        } else {
-            t == &m.identity || strip_ext(t) == m.identity || strip_version(t) == m.identity
-        };
-        let seg = !exact && segment_bounded(t, &m.identity);
-        if !exact && !seg {
-            continue;
-        }
-        let level = if exact && tail_follows(toks, i, &m.tail) {
+/// The process runs exactly the configured launch.
+fn exact_launch(m: &Matcher, p: &RawProc) -> bool {
+    let Some((prog, args)) = p.cmd.split_first() else {
+        return false;
+    };
+    let Some(l) = launch_parts(prog.clone(), args.to_vec()) else {
+        return false;
+    };
+    let have = split_pairs(l.args.iter().map(|a| norm_tok(a)));
+    same_program(&m.program, &l.program)
+        && have.len() == m.args.len()
+        && m.args.iter().zip(&have).all(|(w, t)| w == ANY || w == t)
+}
+
+/// `verified` only for the exact launch under the server's own agent; a `warning` when the
+/// server's identity merely appears in the command line.
+fn match_level(m: &Matcher, p: &RawProc, toks: &[String], owner: Option<Agent>) -> Option<Status> {
+    if exact_launch(m, p) {
+        return Some(if owner == Some(m.server.agent) {
             Status::Verified
         } else {
             Status::Warning
-        };
-        best = Some(best.map_or(level, |b| b.min(level)));
+        });
     }
-    best
+    toks.iter()
+        .enumerate()
+        .any(|(i, t)| {
+            let exact = if i == 0 && m.program_identity {
+                canonical_program(t) == m.identity || strip_ext(t) == m.identity
+            } else {
+                t == &m.identity || strip_ext(t) == m.identity || strip_version(t) == m.identity
+            };
+            exact || segment_bounded(t, &m.identity)
+        })
+        .then_some(Status::Warning)
 }
 
 pub fn host_of(name: &str) -> Option<Agent> {
@@ -244,6 +260,14 @@ pub fn host_of(name: &str) -> Option<Agent> {
 
 pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceReport {
     let by_pid: HashMap<u32, &RawProc> = raw.iter().map(|p| (p.pid, p)).collect();
+    // Parent links whose parent is not older than the child are not trusted (pid reuse).
+    let parent: HashMap<u32, u32> = raw
+        .iter()
+        .filter_map(|p| {
+            let pp = p.ppid?;
+            (by_pid.get(&pp)?.run_secs >= p.run_secs).then_some((p.pid, pp))
+        })
+        .collect();
     let matchers: Vec<Matcher> = servers
         .iter()
         .filter(|s| s.is_effective())
@@ -251,14 +275,14 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
         .collect();
 
     let owner_of = |pid: u32| -> Option<Agent> {
-        let mut cur = by_pid.get(&pid)?.ppid;
+        let mut cur = parent.get(&pid).copied();
         let mut hops = 0;
         while let Some(pp) = cur {
             let p = by_pid.get(&pp)?;
             if let Some(o) = host_of(&p.name) {
                 return Some(o);
             }
-            cur = p.ppid;
+            cur = parent.get(&pp).copied();
             hops += 1;
             if hops > 32 {
                 break;
@@ -289,7 +313,7 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
         let mut hits: Vec<(Status, ServerRef)> = matchers
             .iter()
             .filter(|m| owner.is_none_or(|o| m.server.agent == o))
-            .filter_map(|m| match_level(m, &toks).map(|l| (l, m.server.clone())))
+            .filter_map(|m| match_level(m, p, &toks, owner).map(|l| (l, m.server.clone())))
             .collect();
         if hits.is_empty() {
             if (runtime || canonical_program(&p.name).contains("mcp"))
@@ -322,7 +346,9 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
                 return r.clone();
             }
             match by_pid.get(&c) {
-                Some(p) if hops < 32 && (c == pid || host_of(&p.name).is_none()) => cur = p.ppid,
+                Some(p) if hops < 32 && (c == pid || host_of(&p.name).is_none()) => {
+                    cur = parent.get(&c).copied()
+                }
                 _ => break,
             }
             hops += 1;
@@ -352,10 +378,8 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
 
     // 2. close over descendants (launcher wrappers, helpers)
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for p in raw {
-        if let Some(pp) = p.ppid {
-            children.entry(pp).or_default().push(p.pid);
-        }
+    for (&c, &pp) in &parent {
+        children.entry(pp).or_default().push(c);
     }
     let mut members: HashSet<u32> = matched.keys().copied().collect();
     let mut stack: Vec<u32> = members.iter().copied().collect();
@@ -371,8 +395,9 @@ pub fn classify(raw: &[RawProc], servers: &[Server], self_pid: u32) -> ResourceR
     let mut trees = vec![];
     for &pid in &members {
         let p = by_pid[&pid];
-        if p.ppid
-            .is_some_and(|pp| members.contains(&pp) && absorbs(pp, pid))
+        if parent
+            .get(&pid)
+            .is_some_and(|&pp| members.contains(&pp) && absorbs(pp, pid))
         {
             continue;
         }

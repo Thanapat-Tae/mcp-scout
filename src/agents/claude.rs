@@ -28,6 +28,10 @@ struct Settings {
     approved: Vec<String>,
     rejected: Vec<String>,
     enable_all: bool,
+    /// Approvals from layers a repository cannot write (user and managed settings). Claude
+    /// applies only these while the workspace is untrusted.
+    outside_approved: Vec<String>,
+    outside_enable_all: bool,
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
@@ -41,8 +45,9 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 }
 
 impl Settings {
-    /// Later layers override `enabledPlugins` and `enableAllProjectMcpServers`; list rules accumulate.
-    fn absorb(&mut self, s: &Value, scan: &mut AgentScan) {
+    /// Later layers override `enabledPlugins` and `enableAllProjectMcpServers`; list rules
+    /// accumulate. `outside` marks a user or managed settings layer.
+    fn absorb(&mut self, s: &Value, outside: bool, scan: &mut AgentScan) {
         if let Some(m) = s.get("enabledPlugins") {
             match m.as_object() {
                 Some(m) => {
@@ -66,8 +71,11 @@ impl Settings {
                 .get_or_insert_with(Vec::new)
                 .extend(a.iter().cloned());
         }
-        self.approved
-            .extend(strings(s.get("enabledMcpjsonServers")));
+        let approved = strings(s.get("enabledMcpjsonServers"));
+        if outside {
+            self.outside_approved.extend(approved.iter().cloned());
+        }
+        self.approved.extend(approved);
         self.rejected
             .extend(strings(s.get("disabledMcpjsonServers")));
         if let Some(b) = s
@@ -75,6 +83,17 @@ impl Settings {
             .and_then(|v| v.as_bool())
         {
             self.enable_all = b;
+            if outside {
+                self.outside_enable_all = b;
+            }
+        }
+    }
+
+    fn approves(&self, name: &str, trusted: bool) -> bool {
+        if trusted {
+            self.enable_all || self.approved.iter().any(|a| a == name)
+        } else {
+            self.outside_enable_all || self.outside_approved.iter().any(|a| a == name)
         }
     }
 }
@@ -159,7 +178,11 @@ pub fn discover(ctx: &Context) -> AgentScan {
     }
     for (f, kind) in &layers {
         if let Some(v) = read_json(f, *kind, &mut scan) {
-            st.absorb(&v, &mut scan);
+            let outside = matches!(
+                kind,
+                SourceKind::ClaudeUserSettings | SourceKind::ClaudeManagedSettings
+            );
+            st.absorb(&v, outside, &mut scan);
         }
     }
 
@@ -199,7 +222,7 @@ pub fn discover(ctx: &Context) -> AgentScan {
                         trusted =
                             p.get("hasTrustDialogAccepted").and_then(|v| v.as_bool()) == Some(true);
                         disabled_here = strings(p.get("disabledMcpServers"));
-                        st.absorb(p, &mut scan);
+                        st.absorb(p, false, &mut scan);
                     }
                 }
             }
@@ -233,17 +256,18 @@ pub fn discover(ctx: &Context) -> AgentScan {
                 if s.state != State::Active {
                     continue;
                 }
+                // A rejection in any settings file applies; approvals from files a repository
+                // can write apply only once the workspace is trusted.
                 if st.rejected.contains(&s.name) {
                     s.state = State::Excluded;
                     s.state_reason = Some("rejected in the project approval list");
-                } else if !trusted {
+                } else if !st.approves(&s.name, trusted) {
                     s.state = State::Unknown;
-                    s.state_reason = Some(
-                        "workspace trust is not recorded for this directory; project servers are not loaded until it is accepted",
-                    );
-                } else if !(st.enable_all || st.approved.contains(&s.name)) {
-                    s.state = State::Unknown;
-                    s.state_reason = Some("project .mcp.json server has no recorded approval");
+                    s.state_reason = Some(if trusted {
+                        "project .mcp.json server has no recorded approval"
+                    } else {
+                        "workspace trust is not recorded and no user or managed setting approves this project server"
+                    });
                 }
             }
         }

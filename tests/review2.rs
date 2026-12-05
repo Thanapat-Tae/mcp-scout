@@ -4,6 +4,10 @@
 //! synthetic-secret injection), filesystem isolation (reparse points), effective
 //! configuration, process matching, SemVer, and heuristic certainty. All data is
 //! synthetic; no test contacts a network share (junctions point at local temp dirs).
+//! Output channels are tested through the binary; assertions about *which* definition won
+//! use `common::view`, the same scan with raw names restored (public output is opaque).
+
+mod common;
 
 use mcp_scout::model::{Agent, Scope, ScopeKind, Server, SourceKind, Status};
 use mcp_scout::parse::parse_server;
@@ -66,10 +70,10 @@ impl T {
     fn cmd(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
         self.run(&self.home(), &self.proj(), args, envs)
     }
+    /// The scan `run(home, cwd, ["scan", "--json"])` performs, with raw names.
     fn scan_at(&self, home: &Path, cwd: &Path) -> Value {
-        let o = self.run(home, cwd, &["scan", "--json"], &[]);
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        serde_json::from_slice(&o.stdout).unwrap()
+        let pf = self.dir.path().join("pf");
+        common::view(home, cwd, &self.dir.path().join("pd"), Some(&pf))
     }
     fn scan_in(&self, cwd: &Path) -> Value {
         self.scan_at(&self.home(), cwd)
@@ -228,27 +232,32 @@ fn injected_secrets_never_reach_any_command_or_channel() {
     let v: Value = serde_json::from_slice(&scan.stdout).unwrap();
 
     // Positive controls: the fixture really was discovered (so a clean result is meaningful).
+    let raw = t.scan();
+    let names: Vec<&str> = raw["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    for want in [
+        "inj-args", "inj-url", "inj-env", "inj-frag", "plug", "cplug",
+    ] {
+        assert!(names.contains(&want), "{want} not discovered: {names:?}");
+    }
     let ids: Vec<String> = v["servers"]
         .as_array()
         .unwrap()
         .iter()
         .map(|s| s["name"].as_str().unwrap().to_string())
         .collect();
-    for want in [
-        "inj-args", "inj-url", "inj-env", "inj-frag", "plug", "cplug",
-    ] {
-        assert!(
-            ids.iter().any(|i| i == want),
-            "{want} not discovered: {ids:?}"
-        );
-    }
     assert!(ids.len() >= 12, "fixture under-discovered: {ids:?}");
+    assert!(ids.iter().all(|i| i.starts_with("server-")), "{ids:?}");
     assert!(!findings(&v, "unreadable-config").is_empty());
     assert!(!findings(&v, "malformed-config").is_empty());
 
     let txt = t.cmd(&["scan"], INJ_ENV);
     assert_clean("scan", &text(&txt));
-    assert!(String::from_utf8_lossy(&txt.stdout).contains("inj-args"));
+    assert!(String::from_utf8_lossy(&txt.stdout).contains("server-"));
 
     let mut diagnosed = 0;
     for id in &ids {
@@ -491,13 +500,15 @@ fn flag_value_pairs_and_order_must_match() {
         "x",
         json!({"command":"mytool","args":["serve","--port","80","--host","lo"]}),
     )];
+    // Under its agent (third review: `verified` also needs an agent ancestor).
+    let host = || proc(1, 0, "claude.exe", &["claude"]);
     let swapped = proc(
         2,
-        0,
+        1,
         "mytool.exe",
         &["mytool", "serve", "--port", "lo", "--host", "80"],
     );
-    let r = classify(&[swapped], &s, 999);
+    let r = classify(&[host(), swapped], &s, 999);
     assert!(
         r.trees.iter().all(|t| t.confidence != Status::Verified),
         "swapped flag values verified: {:?}",
@@ -505,20 +516,20 @@ fn flag_value_pairs_and_order_must_match() {
     );
     let exact = proc(
         3,
-        0,
+        1,
         "mytool.exe",
         &["mytool", "serve", "--port", "80", "--host", "lo"],
     );
-    let r = classify(&[exact], &s, 999);
+    let r = classify(&[host(), exact], &s, 999);
     assert_eq!(r.trees[0].confidence, Status::Verified);
     let eq = proc(
         4,
-        0,
+        1,
         "mytool.exe",
         &["mytool", "serve", "--port=80", "--host=lo"],
     );
     assert_eq!(
-        classify(&[eq], &s, 999).trees[0].confidence,
+        classify(&[host(), eq], &s, 999).trees[0].confidence,
         Status::Verified
     );
 }
